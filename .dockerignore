@@ -1,0 +1,5 @@
+target
+node_modules
+apps/nodex-desktop/dist
+dist-installers
+.git

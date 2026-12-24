@@ -1,0 +1,16 @@
+[package]
+name = "nodex-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mdns-sd.workspace = true
+tokio.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+hostname.workspace = true
+if-addrs.workspace = true
+mac_address.workspace = true
+chrono.workspace = true

@@ -1,0 +1,84 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nodex-protocol",
+    "crates/nodex-crypto",
+    "crates/nodex-discovery",
+    "crates/nodex-transport",
+    "crates/nodex-platform",
+    "crates/nodex-host",
+    "crates/nodex-viewer",
+    "apps/nodex-desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Async & runtime
+tokio = { version = "1", features = ["full"] }
+
+# Serialization & data
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = "1"
+bytes = "1"
+hex = "0.4"
+
+# Errors & logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Crypto & TLS (strictly ring — no cmake/aws-lc-rs!)
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log", "bloom"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core"] }
+spake2 = "0.4"
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+x509-parser = "0.16"
+
+# Discovery & system
+mdns-sd = "0.23"
+arboard = "3"
+dirs = "6"
+hostname = "0.4"
+if-addrs = "0.13"
+mac_address = "1"
+chrono = { version = "0.4", features = ["serde"] }
+
+# Cross-platform codecs, PTY & dialogs
+openh264 = { version = "0.9", features = ["source"] }
+portable-pty = "0.9"
+rfd = "0.15"
+x11rb = { version = "0.14", features = ["randr", "xtest"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Shutdown"] }
+
+# Rendering & windowing (pinned to egui-wgpu 0.38 <-> wgpu 30 <-> winit 0.30.13)
+egui = "0.38"
+egui-wgpu = "0.38"
+egui-winit = "0.38"
+wgpu = "30"
+winit = "0.30.13"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+
+# Build
+cc = "1"
+
+# Workspace crates
+nodex-protocol = { path = "crates/nodex-protocol" }
+nodex-crypto = { path = "crates/nodex-crypto" }
+nodex-discovery = { path = "crates/nodex-discovery" }
+nodex-transport = { path = "crates/nodex-transport" }
+nodex-platform = { path = "crates/nodex-platform" }
+nodex-host = { path = "crates/nodex-host" }

@@ -1,0 +1,11 @@
+/target
+/target-linux
+/dist-installers
+node_modules
+apps/nodex-desktop/dist
+apps/nodex-desktop/src-tauri/target
+apps/nodex-desktop/src-tauri/gen
+apps/nodex-desktop/src-tauri/binaries
+.DS_Store
+*.log
+*.tmp

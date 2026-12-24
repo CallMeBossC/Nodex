@@ -1,0 +1,23 @@
+[package]
+name = "nodex-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+spake2.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+x509-parser.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+chrono.workspace = true
+nodex-protocol.workspace = true
