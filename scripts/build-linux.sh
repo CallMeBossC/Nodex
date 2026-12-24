@@ -5,9 +5,11 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist-installers"
 IMAGE_TAG="nodex-linux-builder:ubuntu24"
 PLATFORM="${1:-linux/amd64}"
-VERSION="0.1.0"
+INCLUDE_APPIMAGE="${INCLUDE_APPIMAGE:-0}"
 
 mkdir -p "$DIST_DIR"
+
+T_START="$(date +%s)"
 
 # Ensure platform-independent frontend dist/ is built on the host
 if [[ ! -f "$ROOT_DIR/apps/nodex-desktop/dist/index.html" ]]; then
@@ -20,24 +22,37 @@ if ! docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
   docker build --platform "$PLATFORM" -t "$IMAGE_TAG" -f "$ROOT_DIR/docker/Dockerfile.linux-build" "$ROOT_DIR"
 fi
 
-echo "==> [Linux] Building .deb & .AppImage inside container (isolated CARGO_TARGET_DIR)..."
+BUNDLES="deb"
+if [[ "$INCLUDE_APPIMAGE" == "1" ]]; then
+  BUNDLES="deb,appimage"
+fi
+
+echo "==> [Linux] Building ($BUNDLES) inside container (single tauri build pass, cached Cargo registry & tauri-cli)..."
 docker run --rm --platform "$PLATFORM" \
   -v "$ROOT_DIR:/workspace" \
+  -v nodex-linux-cargo-cache:/usr/local/cargo/registry \
+  -v nodex-linux-tauri-cli:/opt/tauri-cli \
   -e CARGO_TARGET_DIR=/workspace/target-linux \
   -e APPIMAGE_EXTRACT_AND_RUN=1 \
+  -e BUNDLES="$BUNDLES" \
   "$IMAGE_TAG" bash -lc '
     set -euo pipefail
     TRIPLE="$(rustc -vV | sed -n "s/host: //p")"
     echo "Host triple: $TRIPLE"
 
-    # Install @tauri-apps/cli into /opt/tauri-cli without touching host node_modules
+    T0="$(date +%s)"
     if [[ ! -x /opt/tauri-cli/node_modules/.bin/tauri ]]; then
       mkdir -p /opt/tauri-cli
       npm --prefix /opt/tauri-cli install --no-save @tauri-apps/cli@^2.5.0
     fi
+    T1="$(date +%s)"
+    echo "--> [Timing] tauri-cli check/install: $((T1 - T0))s"
     TAURI_BIN="/opt/tauri-cli/node_modules/.bin/tauri"
 
     cargo build --release -p nodex-viewer -p nodex-host
+    T2="$(date +%s)"
+    echo "--> [Timing] sidecar cargo build:     $((T2 - T1))s"
+
     mkdir -p apps/nodex-desktop/src-tauri/binaries
     cp "$CARGO_TARGET_DIR/release/nodex-viewer" "apps/nodex-desktop/src-tauri/binaries/nodex-viewer-$TRIPLE"
     cp "$CARGO_TARGET_DIR/release/nodex-hostd" "apps/nodex-desktop/src-tauri/binaries/nodex-hostd-$TRIPLE"
@@ -47,27 +62,22 @@ docker run --rm --platform "$PLATFORM" \
     "$TAURI_BIN" build \
       -c src-tauri/tauri.bundle.conf.json \
       --config "{\"build\":{\"beforeBuildCommand\":\"\"}}" \
-      --bundles deb
+      --bundles "$BUNDLES"
+    T3="$(date +%s)"
+    echo "--> [Timing] tauri build ($BUNDLES):       $((T3 - T2))s"
 
     mkdir -p /workspace/dist-installers
-    DEB_FILE="$(find "$CARGO_TARGET_DIR/release/bundle/deb" -name "*.deb" | head -n 1)"
+    DEB_FILE="$(find "$CARGO_TARGET_DIR/release/bundle/deb" -name "*.deb" 2>/dev/null | head -n 1 || true)"
     if [[ -n "$DEB_FILE" ]]; then
       cp "$DEB_FILE" "/workspace/dist-installers/NodeX_0.1.0_linux_amd64.deb"
     fi
-
-    # Also attempt AppImage (non-fatal if linuxdeploy download is blocked inside container)
-    if "$TAURI_BIN" build \
-      -c src-tauri/tauri.bundle.conf.json \
-      --config "{\"build\":{\"beforeBuildCommand\":\"\"}}" \
-      --bundles appimage; then
-      AI_FILE="$(find "$CARGO_TARGET_DIR/release/bundle/appimage" -name "*.AppImage" | head -n 1 || true)"
-      if [[ -n "$AI_FILE" ]]; then
-        cp "$AI_FILE" "/workspace/dist-installers/NodeX_0.1.0_linux_amd64.AppImage"
-      fi
-    else
-      echo "WARN: AppImage bundling failed (likely linuxdeploy network access); .deb succeeded."
+    AI_FILE="$(find "$CARGO_TARGET_DIR/release/bundle/appimage" -name "*.AppImage" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$AI_FILE" ]]; then
+      cp "$AI_FILE" "/workspace/dist-installers/NodeX_0.1.0_linux_amd64.AppImage"
     fi
   '
 
+T_END="$(date +%s)"
+echo "==> [Timing] Total wall-clock time:   $((T_END - T_START))s"
 echo "==> [Linux] Artifacts in $DIST_DIR:"
 ls -lh "$DIST_DIR"

@@ -28,10 +28,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       echo "apt attempt $attempt failed, retrying in 3s..."; sleep 3; \
     done
 
-# Install Node 22 LTS
+# Install Node 22 LTS + pre-install @tauri-apps/cli so container runs skip npm install
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get -o Acquire::Retries=5 install -y nodejs \
     && npm config set registry https://registry.npmmirror.com/ \
+    && mkdir -p /opt/tauri-cli \
+    && npm --prefix /opt/tauri-cli install --no-save @tauri-apps/cli@^2.5.0 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Rust stable
