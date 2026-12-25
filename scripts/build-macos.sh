@@ -26,8 +26,34 @@ npx tauri build -c src-tauri/tauri.bundle.conf.json --bundles app
 APP_BUNDLE="$ROOT_DIR/target/release/bundle/macos/NodeX.app"
 DMG_OUT="$DIST_DIR/NodeX_${VERSION}_macos_aarch64.dmg"
 
-echo "==> [macOS] Ad-hoc signing NodeX.app bundle (binding Info.plist for macOS TCC)..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+echo "==> [macOS] Signing NodeX.app bundle (stable identity preserves macOS TCC permissions)..."
+SIGN_ID="${NODEX_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep -E 'Developer ID Application|Apple Development' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+fi
+if [[ -z "$SIGN_ID" ]]; then
+  SIGN_ID="-"
+fi
+
+sign_bundle() {
+  local id="$1"
+  echo "    Using signing identity: $id"
+  codesign --force --sign "$id" "$APP_BUNDLE/Contents/MacOS/nodex-viewer"
+  codesign --force --sign "$id" "$APP_BUNDLE/Contents/MacOS/nodex-hostd"
+  codesign --force --sign "$id" "$APP_BUNDLE"
+}
+
+if [[ "$SIGN_ID" != "-" ]]; then
+  if ! sign_bundle "$SIGN_ID"; then
+    echo "WARNING: Signing with '$SIGN_ID' failed; falling back to ad-hoc signing (-)."
+    codesign --force --deep --sign - "$APP_BUNDLE"
+  fi
+else
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
+
+echo "==> [macOS] Verifying NodeX.app signature..."
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> [macOS] Packaging DMG via hdiutil (Finder-free, CI-safe)..."
 STAGE_DIR="$(mktemp -d)"

@@ -26,8 +26,8 @@ struct Args {
     #[arg(long, default_value = "0.0.0.0")]
     bind: String,
 
-    /// Capture source: virtual (loopback test canvas) or screen (real display)
-    #[arg(short, long, value_enum, default_value_t = SourceArg::Virtual)]
+    /// Capture source: screen (real display) or virtual (loopback test canvas)
+    #[arg(short, long, value_enum, default_value_t = SourceArg::Screen)]
     source: SourceArg,
 
     /// Optional fixed 6-digit pairing code (random if omitted)

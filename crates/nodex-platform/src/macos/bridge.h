@@ -49,8 +49,11 @@ void *nodex_sc_start(
     uint32_t fps,
     int32_t show_cursor,
     NodeXFrameCallback cb,
-    void *user_data
+    void *user_data,
+    char *err_buf,
+    size_t err_buf_len
 );
+int32_t nodex_sc_is_stopped(void *handle, char *err_buf, size_t err_buf_len);
 void nodex_sc_stop(void *handle);
 
 // VideoToolbox Encoder (codec_type: 1 = H.264, 2 = HEVC)

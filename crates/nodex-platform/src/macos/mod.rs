@@ -1,4 +1,4 @@
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
@@ -47,7 +47,14 @@ extern "C" {
         show_cursor: i32,
         cb: FrameCb,
         user_data: *mut c_void,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
     ) -> *mut c_void;
+    fn nodex_sc_is_stopped(
+        handle: *mut c_void,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> i32;
     fn nodex_sc_stop(handle: *mut c_void);
 
     fn nodex_vt_enc_create(
@@ -229,6 +236,7 @@ impl MacScreenCapturer {
         let (tx, rx) = mpsc::sync_channel(2);
         let ctx = Box::new(CaptureCallbackCtx { tx });
         let ctx_ptr = ctx.as_ref() as *const CaptureCallbackCtx as *mut c_void;
+        let mut err_buf = [0u8; 512];
         let handle = unsafe {
             nodex_sc_start(
                 display_id,
@@ -238,12 +246,23 @@ impl MacScreenCapturer {
                 i32::from(show_cursor),
                 capture_trampoline,
                 ctx_ptr,
+                err_buf.as_mut_ptr() as *mut c_char,
+                err_buf.len(),
             )
         };
         if handle.is_null() {
-            return Err(anyhow!(
-                "ScreenCaptureKit failed to start (check macOS 屏幕录制 permission)"
-            ));
+            let msg = unsafe {
+                CStr::from_ptr(err_buf.as_ptr() as *const c_char)
+                    .to_string_lossy()
+                    .trim()
+                    .to_string()
+            };
+            if msg.is_empty() {
+                return Err(anyhow!(
+                    "ScreenCaptureKit failed to start (check macOS 屏幕录制 permission)"
+                ));
+            }
+            return Err(anyhow!("{msg}"));
         }
         Ok(Self {
             handle,
@@ -262,7 +281,29 @@ impl ScreenCapturer for MacScreenCapturer {
                 }
                 Ok(Some(latest))
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut err_buf = [0u8; 512];
+                let stopped = unsafe {
+                    nodex_sc_is_stopped(
+                        self.handle,
+                        err_buf.as_mut_ptr() as *mut c_char,
+                        err_buf.len(),
+                    )
+                };
+                if stopped != 0 {
+                    let msg = unsafe {
+                        CStr::from_ptr(err_buf.as_ptr() as *const c_char)
+                            .to_string_lossy()
+                            .trim()
+                            .to_string()
+                    };
+                    if msg.is_empty() {
+                        return Err(anyhow!("ScreenCaptureKit stream stopped"));
+                    }
+                    return Err(anyhow!("{msg}"));
+                }
+                Ok(None)
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(anyhow!("ScreenCaptureKit stream disconnected"))
             }

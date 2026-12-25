@@ -448,6 +448,21 @@ mod tests {
     }
 
     #[test]
+    fn control_message_capture_error_roundtrip() {
+        let msg = ControlMessage::CaptureError {
+            message: "缺少屏幕录制权限 (SCStreamError -3801)".to_string(),
+        };
+        let encoded = bincode::serialize(&msg).unwrap();
+        let decoded: ControlMessage = bincode::deserialize(&encoded).unwrap();
+        match decoded {
+            ControlMessage::CaptureError { message } => {
+                assert_eq!(message, "缺少屏幕录制权限 (SCStreamError -3801)");
+            }
+            _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
     fn packetize_and_reassemble_exact() {
         let payload: Vec<u8> = (0..12_345u32).map(|i| (i * 31 % 251) as u8).collect();
         let pkts = packetize_frame(7, 123_456, VideoCodec::Hevc, true, false, &payload, 1200, 8);

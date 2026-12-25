@@ -334,10 +334,13 @@ async fn run_client_session(
         start_cfg.codec = common_codecs[0];
     }
     if start_cfg.display_id == 0 {
-        if let Some(primary) = displays
+        let candidates = displays
             .iter()
+            .filter(|d| !(capture_source == "screen" && d.id == 9999));
+        if let Some(primary) = candidates
+            .clone()
             .find(|d| d.is_primary)
-            .or_else(|| displays.first())
+            .or_else(|| candidates.clone().next())
         {
             start_cfg.display_id = primary.id;
         }
@@ -378,23 +381,37 @@ async fn run_client_session(
     });
 
     let shared_ctrl = shared.clone();
+    let wake_ctrl = on_wake.clone();
     let ctrl_reader = tokio::spawn(async move {
         while let Ok(msg) = read_framed::<ControlMessage>(&mut ctrl_recv).await {
-            if let ControlMessage::HostTelemetry {
-                encode_us,
-                active_codec,
-                width,
-                height,
-                capture_source,
-                ..
-            } = msg
-            {
-                let mut t = shared_ctrl.telemetry.lock().unwrap();
-                t.host_encode_ms = encode_us as f32 / 1000.0;
-                t.codec = active_codec;
-                t.width = width;
-                t.height = height;
-                t.capture_source = capture_source;
+            match msg {
+                ControlMessage::HostTelemetry {
+                    encode_us,
+                    active_codec,
+                    width,
+                    height,
+                    capture_source,
+                    ..
+                } => {
+                    let mut t = shared_ctrl.telemetry.lock().unwrap();
+                    t.host_encode_ms = encode_us as f32 / 1000.0;
+                    t.codec = active_codec;
+                    t.width = width;
+                    t.height = height;
+                    t.capture_source = capture_source.clone();
+                    if capture_source == "screen" && width > 0 && t.status_text == "远端屏幕采集失败" {
+                        t.error = None;
+                        t.status_text = "已连接".to_string();
+                    }
+                }
+                ControlMessage::CaptureError { message } => {
+                    let mut t = shared_ctrl.telemetry.lock().unwrap();
+                    t.error = Some(message);
+                    t.status_text = "远端屏幕采集失败".to_string();
+                    drop(t);
+                    wake_ctrl();
+                }
+                _ => {}
             }
         }
     });
@@ -551,6 +568,8 @@ async fn run_client_session(
                                     t.decode_ms = last_decode_ms;
                                     t.fec_recovered = reassembler.total_fec_recovered;
                                     t.dropped_frames = reassembler.total_dropped_frames;
+                                    t.error = None;
+                                    t.status_text = "已连接".to_string();
                                 }
                                 wake_video();
                             }

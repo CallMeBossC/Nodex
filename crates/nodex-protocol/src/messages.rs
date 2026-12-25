@@ -155,6 +155,7 @@ pub enum ControlMessage {
     Ping { seq: u64, sent_us: u64 },
     Pong { seq: u64, sent_us: u64 },
     Disconnect,
+    CaptureError { message: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

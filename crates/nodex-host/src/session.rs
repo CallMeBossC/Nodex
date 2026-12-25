@@ -272,6 +272,9 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));
+    let capture_ready = Arc::new(AtomicBool::new(
+        capture_source == CaptureSourceKind::VirtualTestCanvas,
+    ));
     let stream_cfg_slot: Arc<Mutex<Option<StreamConfig>>> = Arc::new(Mutex::new(None));
     let active_display_rect = Arc::new(Mutex::new(DisplayRect::new(0, 0, 1280, 720)));
     let mut video_task_started = false;
@@ -281,6 +284,7 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
     let state_streams = state.clone();
     let stop_streams = stop_flag.clone();
     let display_rect_streams = active_display_rect.clone();
+    let capture_ready_streams = capture_ready.clone();
     let stream_acceptor = tokio::spawn(async move {
         while !stop_streams.load(Ordering::Relaxed) {
             let Ok((send, mut recv)) = conn_streams.accept_bi().await else {
@@ -293,8 +297,10 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
                 StreamKind::Input => {
                     let st = state_streams.clone();
                     let dr = display_rect_streams.clone();
+                    let cr = capture_ready_streams.clone();
                     tokio::spawn(async move {
-                        handle_input_stream(recv, st, dr, is_loopback_peer, capture_source).await;
+                        handle_input_stream(recv, st, dr, is_loopback_peer, capture_source, cr)
+                            .await;
                     });
                 }
                 StreamKind::Clipboard => {
@@ -345,6 +351,7 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
                     let ctrl_v = ctrl_tx.clone();
                     let vi_v = state.virtual_input.clone();
                     let dr_v = active_display_rect.clone();
+                    let cr_v = capture_ready.clone();
                     let displays_v = displays.clone();
                     video_handle = Some(
                         std::thread::Builder::new()
@@ -360,6 +367,7 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
                                     stop_v,
                                     ctrl_v,
                                     dr_v,
+                                    cr_v,
                                 );
                             })?,
                     );
@@ -470,6 +478,7 @@ fn run_video_pipeline(
     stop_flag: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<ControlMessage>,
     active_display_rect: Arc<Mutex<DisplayRect>>,
+    capture_ready: Arc<AtomicBool>,
 ) {
     let mut current_cfg = match cfg_slot.lock().unwrap().clone() {
         Some(c) => c,
@@ -508,42 +517,42 @@ fn run_video_pipeline(
     let build_capturer =
         |cfg: &StreamConfig,
          cur_displays: &mut Vec<nodex_protocol::DisplayDescriptor>|
-         -> (Box<dyn ScreenCapturer>, String) {
-            if capture_source == CaptureSourceKind::RealScreen && cfg.display_id != VIRTUAL_DISPLAY_ID
-            {
+         -> Result<(Box<dyn ScreenCapturer>, String)> {
+            if capture_source == CaptureSourceKind::RealScreen {
+                let req_display_id = if cfg.display_id == VIRTUAL_DISPLAY_ID {
+                    0
+                } else {
+                    cfg.display_id
+                };
                 wake_display();
                 let target_w = cfg.max_width.min(1920);
                 let target_h = cfg.max_height.min(1080);
-                match create_screen_capturer(
-                    cfg.display_id,
+                let cap = create_screen_capturer(
+                    req_display_id,
                     target_w,
                     target_h,
                     cfg.fps,
                     cfg.show_cursor,
-                ) {
-                    Ok(cap) => {
-                        let refreshed = list_displays();
-                        if !refreshed.is_empty() {
-                            *cur_displays = refreshed;
-                        }
-                        return (cap, "screen".to_string());
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Real screen capture unavailable ({e}); falling back to virtual canvas"
-                        );
-                    }
+                )?;
+                let refreshed = list_displays();
+                if !refreshed.is_empty() {
+                    *cur_displays = refreshed;
                 }
+                return Ok((cap, "screen".to_string()));
             }
             let w = cfg.max_width.clamp(640, 1920);
             let h = cfg.max_height.clamp(360, 1080);
-            (
+            Ok((
                 Box::new(VirtualTestSource::new(w, h, cfg.fps, virtual_input.clone())),
                 "virtual".to_string(),
-            )
+            ))
         };
 
-    let (mut capturer, mut active_source_name) = build_capturer(&current_cfg, &mut live_displays);
+    let mut capturer: Option<Box<dyn ScreenCapturer>> = None;
+    let mut active_source_name = capture_source.as_str().to_string();
+    let mut last_capture_retry = Instant::now() - Duration::from_secs(10);
+    let mut last_reported_err: Option<String> = None;
+
     let mut encoder = match create_encoder(
         current_cfg.max_width.clamp(640, 1920),
         current_cfg.max_height.clamp(360, 1080),
@@ -554,7 +563,9 @@ fn run_video_pipeline(
     ) {
         Ok(e) => e,
         Err(e) => {
-            warn!("Failed to create video encoder: {e}");
+            let msg = format!("视频编码器初始化失败：{e}");
+            warn!("{msg}");
+            let _ = ctrl_tx.send(ControlMessage::CaptureError { message: msg });
             return;
         }
     };
@@ -587,9 +598,10 @@ fn run_video_pipeline(
                     || next_cfg.fps != current_cfg.fps
                     || next_cfg.chroma_444 != current_cfg.chroma_444;
                 if need_new_capture {
-                    let (cap, src_name) = build_capturer(&next_cfg, &mut live_displays);
-                    capturer = cap;
-                    active_source_name = src_name;
+                    capturer = None;
+                    capture_ready.store(false, Ordering::Relaxed);
+                    last_capture_retry = Instant::now() - Duration::from_secs(10);
+                    last_reported_err = None;
                     last_frame = None;
                     capture_started_at = Instant::now();
                     got_non_black = false;
@@ -614,8 +626,42 @@ fn run_video_pipeline(
             }
         }
 
+        if capturer.is_none() {
+            let manual_retry = force_keyframe.swap(false, Ordering::Relaxed);
+            if manual_retry || last_capture_retry.elapsed() >= Duration::from_secs(2) {
+                last_capture_retry = Instant::now();
+                match build_capturer(&current_cfg, &mut live_displays) {
+                    Ok((cap, src_name)) => {
+                        capturer = Some(cap);
+                        active_source_name = src_name;
+                        capture_ready.store(true, Ordering::Relaxed);
+                        last_reported_err = None;
+                        last_frame = None;
+                        capture_started_at = Instant::now();
+                        got_non_black = false;
+                        force_keyframe.store(true, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        capture_ready.store(false, Ordering::Relaxed);
+                        let msg = e.to_string();
+                        warn!("Real screen capture unavailable: {msg}");
+                        if manual_retry || last_reported_err.as_deref() != Some(msg.as_str()) {
+                            let _ = ctrl_tx.send(ControlMessage::CaptureError {
+                                message: msg.clone(),
+                            });
+                            last_reported_err = Some(msg);
+                        }
+                    }
+                }
+            }
+            if capturer.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        }
+
         let mut from_cache = false;
-        let frame = match capturer.next_frame(100) {
+        let frame = match capturer.as_mut().unwrap().next_frame(100) {
             Ok(Some(f)) => {
                 if !is_black_frame(&f.bgra) {
                     got_non_black = true;
@@ -633,12 +679,28 @@ fn run_video_pipeline(
                                 "Detected black/headless screen after 2s; switched to virtual display {vd_id}"
                             );
                             current_cfg.display_id = vd_id;
-                            let (cap, src_name) = build_capturer(&current_cfg, &mut live_displays);
-                            capturer = cap;
-                            active_source_name = src_name;
-                            last_frame = None;
-                            capture_started_at = Instant::now();
-                            force_keyframe.store(true, Ordering::Relaxed);
+                            match build_capturer(&current_cfg, &mut live_displays) {
+                                Ok((cap, src_name)) => {
+                                    capturer = Some(cap);
+                                    active_source_name = src_name;
+                                    capture_ready.store(true, Ordering::Relaxed);
+                                    last_reported_err = None;
+                                    last_frame = None;
+                                    capture_started_at = Instant::now();
+                                    force_keyframe.store(true, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    capturer = None;
+                                    capture_ready.store(false, Ordering::Relaxed);
+                                    let msg = e.to_string();
+                                    warn!("Real screen capture after virtual display failed: {msg}");
+                                    let _ = ctrl_tx.send(ControlMessage::CaptureError {
+                                        message: msg.clone(),
+                                    });
+                                    last_reported_err = Some(msg);
+                                    last_capture_retry = Instant::now();
+                                }
+                            }
                             continue;
                         }
                         Err(e) => warn!("headless virtual display auto-recovery failed: {e}"),
@@ -659,19 +721,35 @@ fn run_video_pipeline(
                                 "No screen frames received after 2s; switched to virtual display {vd_id}"
                             );
                             current_cfg.display_id = vd_id;
-                            let (cap, src_name) = build_capturer(&current_cfg, &mut live_displays);
-                            capturer = cap;
-                            active_source_name = src_name;
-                            last_frame = None;
-                            capture_started_at = Instant::now();
-                            force_keyframe.store(true, Ordering::Relaxed);
+                            match build_capturer(&current_cfg, &mut live_displays) {
+                                Ok((cap, src_name)) => {
+                                    capturer = Some(cap);
+                                    active_source_name = src_name;
+                                    capture_ready.store(true, Ordering::Relaxed);
+                                    last_reported_err = None;
+                                    last_frame = None;
+                                    capture_started_at = Instant::now();
+                                    force_keyframe.store(true, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    capturer = None;
+                                    capture_ready.store(false, Ordering::Relaxed);
+                                    let msg = e.to_string();
+                                    warn!("Real screen capture after virtual display failed: {msg}");
+                                    let _ = ctrl_tx.send(ControlMessage::CaptureError {
+                                        message: msg.clone(),
+                                    });
+                                    last_reported_err = Some(msg);
+                                    last_capture_retry = Instant::now();
+                                }
+                            }
                             continue;
                         }
                         Err(e) => warn!("headless virtual display auto-recovery failed: {e}"),
                     }
                 }
-                let needs_refresh =
-                    force_keyframe.load(Ordering::Relaxed) || last_sent_at.elapsed() >= Duration::from_secs(1);
+                let needs_refresh = force_keyframe.load(Ordering::Relaxed)
+                    || last_sent_at.elapsed() >= Duration::from_secs(1);
                 if needs_refresh {
                     if let Some(mut cached) = last_frame.clone() {
                         cached.pts_us = cached.pts_us.saturating_add(16_666);
@@ -685,8 +763,16 @@ fn run_video_pipeline(
                 }
             }
             Err(e) => {
-                warn!("capture error: {e}");
-                break;
+                warn!("capture stream error: {e}");
+                capturer = None;
+                capture_ready.store(false, Ordering::Relaxed);
+                let msg = format!("远端屏幕采集已中断：{e}");
+                let _ = ctrl_tx.send(ControlMessage::CaptureError {
+                    message: msg.clone(),
+                });
+                last_reported_err = Some(msg);
+                last_capture_retry = Instant::now();
+                continue;
             }
         };
 
@@ -762,6 +848,7 @@ async fn handle_input_stream(
     display_rect: Arc<Mutex<DisplayRect>>,
     is_loopback_peer: bool,
     capture_source: CaptureSourceKind,
+    capture_ready: Arc<AtomicBool>,
 ) {
     let mut injector: Box<dyn InputInjector> =
         if capture_source == CaptureSourceKind::VirtualTestCanvas {
@@ -772,6 +859,11 @@ async fn handle_input_stream(
 
     let mut last_wake_at: Option<Instant> = None;
     while let Ok(event) = read_framed::<InputEvent>(&mut recv).await {
+        if capture_source == CaptureSourceKind::RealScreen
+            && !capture_ready.load(Ordering::Relaxed)
+        {
+            continue;
+        }
         // Loopback safety guard: never hijack real macOS/Win/Linux mouse unless explicitly allowed.
         if capture_source == CaptureSourceKind::RealScreen
             && is_loopback_peer

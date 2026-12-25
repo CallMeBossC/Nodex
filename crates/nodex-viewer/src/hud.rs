@@ -102,24 +102,39 @@ pub fn draw_hud(
                     .corner_radius(CornerRadius::same(16))
                     .inner_margin(egui::Margin::symmetric(32, 24))
                     .show(ui, |ui| {
+                        ui.set_max_width(480.0);
                         ui.vertical_centered(|ui| {
+                            let is_capture_err = tel.connected && tel.error.is_some();
                             ui.label(
-                                RichText::new("NodeX 远程桌面")
-                                    .size(19.0)
-                                    .strong()
-                                    .color(accent_blue),
+                                RichText::new(if is_capture_err {
+                                    "无法获取远端屏幕画面"
+                                } else {
+                                    "NodeX 远程桌面"
+                                })
+                                .size(19.0)
+                                .strong()
+                                .color(if is_capture_err { danger } else { accent_blue }),
                             );
                             ui.add_space(8.0);
                             if let Some(err) = &tel.error {
-                                ui.label(RichText::new(err).size(13.5).color(danger));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err).size(13.0).color(danger),
+                                    )
+                                    .wrap(),
+                                );
                                 ui.add_space(12.0);
                                 ui.horizontal(|ui| {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("刷新画面")
-                                                    .size(12.5)
-                                                    .color(text_primary),
+                                                RichText::new(if is_capture_err {
+                                                    "重试采集"
+                                                } else {
+                                                    "刷新画面"
+                                                })
+                                                .size(12.5)
+                                                .color(text_primary),
                                             )
                                             .fill(chip_bg)
                                             .corner_radius(CornerRadius::same(8)),
@@ -240,7 +255,7 @@ pub fn draw_hud(
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("  控制栏 ▾  ").size(11.0).color(text_primary),
+                            RichText::new("  控制栏 ▼  ").size(11.0).color(text_primary),
                         )
                         .fill(bg_glass)
                         .stroke(Stroke::new(1.0, border_subtle))
@@ -274,9 +289,9 @@ pub fn draw_hud(
                         ui.separator();
 
                         let ctrl_label = if hud.expanded {
-                            "控制 ▴"
+                            "控制 ▲"
                         } else {
-                            "控制 ▾"
+                            "控制 ▼"
                         };
                         if ui
                             .add(
@@ -469,6 +484,35 @@ pub fn draw_hud(
                     });
             });
         hud_rect = hud_rect.union(pop.response.rect);
+    }
+
+    // Subtle warning banner when a non-loopback host is unexpectedly streaming the virtual test canvas
+    if tel.connected
+        && tel.width > 0
+        && tel.capture_source == "virtual"
+        && !hud.is_loopback
+        && tel.error.is_none()
+        && !hud.expanded
+    {
+        egui::Area::new(egui::Id::unique("nodex_virtual_canvas_warning"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 52.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(255, 251, 235, 242))
+                    .stroke(Stroke::new(1.0, amber))
+                    .corner_radius(CornerRadius::same(99))
+                    .inner_margin(egui::Margin::symmetric(14, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "当前显示的是被控端虚拟测试画布 — 请确认被控端已更新并开启「真实屏幕采集」与屏幕录制权限",
+                            )
+                            .size(11.5)
+                            .color(amber),
+                        );
+                    });
+            });
     }
 
     // Bottom-center drag-and-drop file transfer toast banner

@@ -241,28 +241,35 @@ export function HostPanel({
 
             <div className="space-y-2">
               <div
-                className={`flex items-center justify-between rounded-xl px-4 py-2.5 text-xs ${
+                className={`rounded-xl px-4 py-2.5 text-xs ${
                   isLight ? "bg-slate-50" : "bg-slate-900/50"
                 }`}
               >
-                <div className="flex items-center gap-2">
-                  {status.permissions.screen_recording ? (
-                    <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                  ) : (
-                    <ShieldAlert className="h-4 w-4 text-amber-500" />
-                  )}
-                  <span className={textMain}>屏幕录制权限</span>
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    {status.permissions.screen_recording ? (
+                      <ShieldCheck className="h-4 w-4 text-emerald-500" />
+                    ) : (
+                      <ShieldAlert className="h-4 w-4 text-amber-500" />
+                    )}
+                    <span className={textMain}>屏幕录制权限</span>
+                  </div>
+                  <button
+                    onClick={() => onOpenPermission("screen")}
+                    className={`font-medium cursor-pointer ${
+                      status.permissions.screen_recording
+                        ? "text-emerald-600"
+                        : "text-blue-600 hover:underline"
+                    }`}
+                  >
+                    {status.permissions.screen_recording ? "已授权" : "去开启"}
+                  </button>
                 </div>
-                <button
-                  onClick={() => onOpenPermission("screen")}
-                  className={`font-medium cursor-pointer ${
-                    status.permissions.screen_recording
-                      ? "text-emerald-600"
-                      : "text-blue-600 hover:underline"
-                  }`}
-                >
-                  {status.permissions.screen_recording ? "已授权" : "去开启"}
-                </button>
+                {!status.permissions.screen_recording && (
+                  <p className={`mt-1.5 text-[11px] leading-relaxed ${textSub}`}>
+                    更新重装后若设置里已勾选仍显示未授权，请先选中 NodeX 点「-」移除再重新添加，并完全退出（⌘Q）重启。
+                  </p>
+                )}
               </div>
 
               <div

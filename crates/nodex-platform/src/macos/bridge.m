@@ -57,6 +57,22 @@ static const uint8_t kAnnexBStartCode[4] = {0x00, 0x00, 0x00, 0x01};
 static pthread_mutex_t g_vdMutex = PTHREAD_MUTEX_INITIALIZER;
 static id g_virtualDisplay = nil;
 static uint32_t g_virtualDisplayId = 0;
+static volatile int32_t g_scPermissionVerified = 0;
+static volatile int32_t g_screenPermRequestedOnce = 0;
+
+static void write_cstr(char *buf, size_t buf_len, NSString *msg) {
+    if (!buf || buf_len == 0) return;
+    if (!msg) {
+        buf[0] = '\0';
+        return;
+    }
+    const char *utf8 = [msg UTF8String];
+    if (!utf8) {
+        buf[0] = '\0';
+        return;
+    }
+    snprintf(buf, buf_len, "%s", utf8);
+}
 
 static int is_display_in_active_list(uint32_t target_id) {
     if (target_id == 0) return 0;
@@ -74,7 +90,7 @@ static int is_display_in_active_list(uint32_t target_id) {
 // ---------------------------------------------------------------------------
 
 int32_t nodex_macos_has_screen_permission(void) {
-    return CGPreflightScreenCaptureAccess() ? 1 : 0;
+    return (CGPreflightScreenCaptureAccess() || g_scPermissionVerified) ? 1 : 0;
 }
 
 int32_t nodex_macos_request_screen_permission(void) {
@@ -294,7 +310,8 @@ void nodex_macos_lock_screen(void) {
 @interface NodeXStreamOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, assign) NodeXFrameCallback callback;
 @property (nonatomic, assign) void *userData;
-@property (nonatomic, assign) BOOL stopped;
+@property (atomic, assign) BOOL stopped;
+@property (atomic, copy) NSString *stopError;
 @end
 
 @implementation NodeXStreamOutput
@@ -364,7 +381,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
-    (void)error;
+    NSString *msg = error
+        ? [NSString stringWithFormat:@"SCStream 已停止 (%@ %ld): %@", error.domain, (long)error.code, error.localizedDescription]
+        : @"SCStream 已停止";
+    NSLog(@"[NodeX] %@", msg);
+    self.stopError = msg;
+    self.stopped = YES;
 }
 
 @end
@@ -379,6 +401,21 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 @implementation NodeXCaptureHandle
 @end
 
+static int is_sc_permission_denied_error(NSError *error) {
+    if (!error) return 0;
+    if (error.code == -3801) return 1;
+    if ([error.domain isEqualToString:SCStreamErrorDomain] && error.code == SCStreamErrorUserDeclined) {
+        return 1;
+    }
+    return 0;
+}
+
+static NSString *format_permission_denied_msg(NSError *error) {
+    return [NSString stringWithFormat:
+        @"macOS 未授权屏幕录制权限 (SCStreamError %ld)。请在「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 NodeX（若更新重装后已勾选仍报错，请先选中点「-」移除再重新添加），然后完全退出(⌘Q)并重启 NodeX。",
+        (long)(error ? error.code : -3801)];
+}
+
 static NodeXCaptureHandle *nodex_sc_start_once(
     uint32_t display_id,
     uint32_t width,
@@ -387,106 +424,180 @@ static NodeXCaptureHandle *nodex_sc_start_once(
     int32_t show_cursor,
     NodeXFrameCallback cb,
     void *user_data,
-    int32_t *out_no_displays
+    int32_t *out_no_displays,
+    int32_t *out_perm_denied,
+    char *err_buf,
+    size_t err_buf_len
 ) {
     if (out_no_displays) *out_no_displays = 0;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NodeXCaptureHandle *resultHandle = nil;
-    __block int32_t noDisplays = 0;
+    if (out_perm_denied) *out_perm_denied = 0;
+
+    // Phase 1: Query shareable content on its own semaphore. Never touch caller stack C pointers inside async blocks.
+    dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+    __block SCShareableContent *capturedContent = nil;
+    __block NSError *contentErr = nil;
 
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                               onScreenWindowsOnly:YES
                                                 completionHandler:^(SCShareableContent *content, NSError *error) {
-        if (error || !content || content.displays.count == 0) {
-            if (!error && content && content.displays.count == 0) {
-                noDisplays = 1;
-            }
-            dispatch_semaphore_signal(sem);
-            return;
-        }
-        SCDisplay *target = nil;
-        for (SCDisplay *d in content.displays) {
-            if (d.displayID == display_id) {
-                target = d;
-                break;
-            }
-        }
-        if (!target) target = content.displays.firstObject;
-
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
-        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-
-        // Preserve display aspect ratio when bounding by requested max width/height.
-        double srcW = (double)(target.width > 0 ? target.width : 1920);
-        double srcH = (double)(target.height > 0 ? target.height : 1080);
-        double maxW = (width > 0) ? (double)width : srcW;
-        double maxH = (height > 0) ? (double)height : srcH;
-        double scale = 1.0;
-        if (srcW > maxW || srcH > maxH) {
-            double sx = maxW / srcW;
-            double sy = maxH / srcH;
-            scale = (sx < sy) ? sx : sy;
-        }
-        uint32_t outW = (uint32_t)(srcW * scale + 0.5);
-        uint32_t outH = (uint32_t)(srcH * scale + 0.5);
-        // Ensure even dimensions >= 16 for hardware H.264/HEVC encoders.
-        outW &= ~1u;
-        outH &= ~1u;
-        if (outW < 16) outW = 16;
-        if (outH < 16) outH = 16;
-
-        cfg.width = outW;
-        cfg.height = outH;
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-        cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)(fps > 0 ? fps : 60));
-        cfg.queueDepth = 3;
-        cfg.showsCursor = show_cursor ? YES : NO;
-
-        NodeXStreamOutput *output = [[NodeXStreamOutput alloc] init];
-        output.callback = cb;
-        output.userData = user_data;
-        output.stopped = NO;
-
-        dispatch_queue_t q = dispatch_queue_create("com.nodex.screencapture", DISPATCH_QUEUE_SERIAL);
-        SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
-        NSError *addErr = nil;
-        if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:&addErr] || addErr) {
-            dispatch_semaphore_signal(sem);
-            return;
-        }
-
-        dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
-        __block BOOL startedOk = NO;
-        [stream startCaptureWithCompletionHandler:^(NSError *startErr) {
-            startedOk = (startErr == nil);
-            dispatch_semaphore_signal(startSem);
-        }];
-        dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
-
-        if (startedOk) {
-            NodeXCaptureHandle *h = [[NodeXCaptureHandle alloc] init];
-            h.stream = stream;
-            h.output = output;
-            h.queue = q;
-            IOPMAssertionID assertId = kIOPMNullAssertionID;
-            if (IOPMAssertionCreateWithName(
-                    kIOPMAssertionTypePreventUserIdleDisplaySleep,
-                    kIOPMAssertionLevelOn,
-                    CFSTR("NodeX Screen Capture Active"),
-                    &assertId
-                ) == kIOReturnSuccess) {
-                h.sleepAssertion = assertId;
-            } else {
-                h.sleepAssertion = kIOPMNullAssertionID;
-            }
-            resultHandle = h;
-        }
-        dispatch_semaphore_signal(sem);
+        capturedContent = content;
+        contentErr = error;
+        dispatch_semaphore_signal(contentSem);
     }];
 
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));
-    if (out_no_displays) *out_no_displays = noDisplays;
-    return resultHandle;
+    long contentWait = dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));
+    if (contentWait != 0) {
+        NSString *msg = @"ScreenCaptureKit 获取屏幕列表超时 (8s)";
+        NSLog(@"[NodeX] %@", msg);
+        write_cstr(err_buf, err_buf_len, msg);
+        return nil;
+    }
+
+    if (contentErr) {
+        if (is_sc_permission_denied_error(contentErr)) {
+            g_scPermissionVerified = 0;
+            if (out_perm_denied) *out_perm_denied = 1;
+            if (!g_screenPermRequestedOnce) {
+                g_screenPermRequestedOnce = 1;
+                CGRequestScreenCaptureAccess();
+            }
+            NSString *msg = format_permission_denied_msg(contentErr);
+            NSLog(@"[NodeX] %@", msg);
+            write_cstr(err_buf, err_buf_len, msg);
+        } else {
+            NSString *msg = [NSString stringWithFormat:@"ScreenCaptureKit 获取屏幕失败 (%@ %ld): %@",
+                             contentErr.domain, (long)contentErr.code, contentErr.localizedDescription];
+            NSLog(@"[NodeX] %@", msg);
+            write_cstr(err_buf, err_buf_len, msg);
+        }
+        return nil;
+    }
+
+    if (!capturedContent || capturedContent.displays.count == 0) {
+        if (out_no_displays) *out_no_displays = 1;
+        NSString *msg = @"未检测到可用显示器 (SCShareableContent displays=0)";
+        NSLog(@"[NodeX] %@", msg);
+        write_cstr(err_buf, err_buf_len, msg);
+        return nil;
+    }
+
+    g_scPermissionVerified = 1;
+
+    // Phase 2: Build and start SCStream OUTSIDE getShareableContent completion handler to avoid serial queue deadlock.
+    SCDisplay *target = nil;
+    for (SCDisplay *d in capturedContent.displays) {
+        if (d.displayID == display_id) {
+            target = d;
+            break;
+        }
+    }
+    if (!target) target = capturedContent.displays.firstObject;
+
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+    SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+
+    double srcW = (double)(target.width > 0 ? target.width : 1920);
+    double srcH = (double)(target.height > 0 ? target.height : 1080);
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(target.displayID);
+    if (mode) {
+        size_t pw = CGDisplayModeGetPixelWidth(mode);
+        size_t ph = CGDisplayModeGetPixelHeight(mode);
+        if (pw > 0 && ph > 0) {
+            srcW = (double)pw;
+            srcH = (double)ph;
+        }
+        CGDisplayModeRelease(mode);
+    }
+
+    double maxW = (width > 0) ? (double)width : srcW;
+    double maxH = (height > 0) ? (double)height : srcH;
+    double scale = 1.0;
+    if (srcW > maxW || srcH > maxH) {
+        double sx = maxW / srcW;
+        double sy = maxH / srcH;
+        scale = (sx < sy) ? sx : sy;
+    }
+    uint32_t outW = (uint32_t)(srcW * scale + 0.5);
+    uint32_t outH = (uint32_t)(srcH * scale + 0.5);
+    outW &= ~1u;
+    outH &= ~1u;
+    if (outW < 16) outW = 16;
+    if (outH < 16) outH = 16;
+
+    cfg.width = outW;
+    cfg.height = outH;
+    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)(fps > 0 ? fps : 60));
+    cfg.queueDepth = 3;
+    cfg.showsCursor = show_cursor ? YES : NO;
+
+    NodeXStreamOutput *output = [[NodeXStreamOutput alloc] init];
+    output.callback = cb;
+    output.userData = user_data;
+    output.stopped = NO;
+    output.stopError = nil;
+
+    dispatch_queue_t q = dispatch_queue_create("com.nodex.screencapture", DISPATCH_QUEUE_SERIAL);
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
+    NSError *addErr = nil;
+    if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:&addErr] || addErr) {
+        NSString *msg = addErr
+            ? [NSString stringWithFormat:@"ScreenCaptureKit 添加输出失败 (%@ %ld): %@", addErr.domain, (long)addErr.code, addErr.localizedDescription]
+            : @"ScreenCaptureKit 添加输出失败";
+        NSLog(@"[NodeX] %@", msg);
+        write_cstr(err_buf, err_buf_len, msg);
+        return nil;
+    }
+
+    dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+    __block NSError *startErr = nil;
+    __block BOOL startDone = NO;
+    [stream startCaptureWithCompletionHandler:^(NSError *err) {
+        startErr = err;
+        startDone = YES;
+        dispatch_semaphore_signal(startSem);
+    }];
+
+    long startWait = dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC));
+    if (startWait != 0 || !startDone) {
+        NSString *msg = @"ScreenCaptureKit 启动采集超时 (6s)";
+        NSLog(@"[NodeX] %@", msg);
+        write_cstr(err_buf, err_buf_len, msg);
+        return nil;
+    }
+
+    if (startErr) {
+        if (is_sc_permission_denied_error(startErr)) {
+            g_scPermissionVerified = 0;
+            if (out_perm_denied) *out_perm_denied = 1;
+            NSString *msg = format_permission_denied_msg(startErr);
+            NSLog(@"[NodeX] %@", msg);
+            write_cstr(err_buf, err_buf_len, msg);
+        } else {
+            NSString *msg = [NSString stringWithFormat:@"ScreenCaptureKit 启动采集失败 (%@ %ld): %@",
+                             startErr.domain, (long)startErr.code, startErr.localizedDescription];
+            NSLog(@"[NodeX] %@", msg);
+            write_cstr(err_buf, err_buf_len, msg);
+        }
+        return nil;
+    }
+
+    NodeXCaptureHandle *h = [[NodeXCaptureHandle alloc] init];
+    h.stream = stream;
+    h.output = output;
+    h.queue = q;
+    IOPMAssertionID assertId = kIOPMNullAssertionID;
+    if (IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep,
+            kIOPMAssertionLevelOn,
+            CFSTR("NodeX Screen Capture Active"),
+            &assertId
+        ) == kIOReturnSuccess) {
+        h.sleepAssertion = assertId;
+    } else {
+        h.sleepAssertion = kIOPMNullAssertionID;
+    }
+    return h;
 }
 
 void *nodex_sc_start(
@@ -496,34 +607,61 @@ void *nodex_sc_start(
     uint32_t fps,
     int32_t show_cursor,
     NodeXFrameCallback cb,
-    void *user_data
+    void *user_data,
+    char *err_buf,
+    size_t err_buf_len
 ) {
     @autoreleasepool {
-        if (!CGPreflightScreenCaptureAccess()) {
-            CGRequestScreenCaptureAccess();
-            return NULL;
-        }
+        if (err_buf && err_buf_len > 0) err_buf[0] = '\0';
         nodex_macos_wake_display();
 
-        if (display_id == 0 && !nodex_macos_has_physical_display()) {
+        if (!nodex_macos_has_physical_display()) {
             uint32_t vd = nodex_macos_ensure_virtual_display(1920, 1080, 60);
-            if (vd != 0) display_id = vd;
+            if (vd != 0 && (display_id == 0 || !is_display_in_active_list(display_id))) {
+                display_id = vd;
+            }
         }
 
         int32_t noDisplays = 0;
+        int32_t permDenied = 0;
         NodeXCaptureHandle *resultHandle = nodex_sc_start_once(
-            display_id, width, height, fps, show_cursor, cb, user_data, &noDisplays
+            display_id, width, height, fps, show_cursor, cb, user_data,
+            &noDisplays, &permDenied, err_buf, err_buf_len
         );
-        if (!resultHandle && noDisplays) {
+        if (!resultHandle && !permDenied && (noDisplays || !nodex_macos_has_physical_display())) {
             uint32_t vd = nodex_macos_ensure_virtual_display(1920, 1080, 60);
             if (vd != 0) {
-                resultHandle = nodex_sc_start_once(
-                    vd, width, height, fps, show_cursor, cb, user_data, NULL
-                );
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    usleep(300 * 1000);
+                    resultHandle = nodex_sc_start_once(
+                        vd, width, height, fps, show_cursor, cb, user_data,
+                        &noDisplays, &permDenied, err_buf, err_buf_len
+                    );
+                    if (resultHandle || permDenied) break;
+                }
             }
         }
-        if (!resultHandle) return NULL;
+        if (!resultHandle) {
+            if (err_buf && err_buf_len > 0 && err_buf[0] == '\0') {
+                write_cstr(err_buf, err_buf_len, @"ScreenCaptureKit 启动失败（未知原因）");
+            }
+            NSLog(@"[NodeX] nodex_sc_start failed: %s", (err_buf && err_buf_len > 0) ? err_buf : "(no details)");
+            return NULL;
+        }
         return (void *)CFBridgingRetain(resultHandle);
+    }
+}
+
+int32_t nodex_sc_is_stopped(void *handle, char *err_buf, size_t err_buf_len) {
+    if (!handle) return 1;
+    @autoreleasepool {
+        NodeXCaptureHandle *h = (__bridge NodeXCaptureHandle *)handle;
+        if (h.output.stopped) {
+            NSString *msg = h.output.stopError ?: @"ScreenCaptureKit 采集流已停止";
+            write_cstr(err_buf, err_buf_len, msg);
+            return 1;
+        }
+        return 0;
     }
 }
 

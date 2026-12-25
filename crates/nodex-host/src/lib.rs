@@ -53,7 +53,7 @@ impl Default for HostConfig {
                 .parse()
                 .unwrap(),
             data_dir: default_data_dir(),
-            capture_source: CaptureSourceKind::VirtualTestCanvas,
+            capture_source: CaptureSourceKind::RealScreen,
             initial_pairing_code: None,
             unattended_password: None,
             allow_loopback_input: false,
@@ -113,14 +113,7 @@ impl HostSharedState {
             CaptureSourceKind::VirtualTestCanvas => {
                 vec![virtual_display_descriptor(1280, 720)]
             }
-            CaptureSourceKind::RealScreen => {
-                let real = list_displays();
-                if real.is_empty() {
-                    vec![virtual_display_descriptor(1280, 720)]
-                } else {
-                    real
-                }
-            }
+            CaptureSourceKind::RealScreen => list_displays(),
         }
     }
 }
@@ -363,5 +356,42 @@ impl HostRuntime {
             discovery,
             server,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_screen_available_displays_never_returns_virtual_canvas_id() {
+        nodex_crypto::install_ring_provider();
+        let dir = std::env::temp_dir().join(format!("nodex_host_unit_{}", rand::random::<u64>()));
+        let identity = DeviceIdentity::load_or_create(&dir).unwrap();
+        let trust_store = TrustStore::load_or_create(&dir).unwrap();
+        let (events, _) = broadcast::channel(4);
+        let state = HostSharedState {
+            identity,
+            trust_store,
+            host_name: "test-host".to_string(),
+            port: 45880,
+            pairing_code: RwLock::new("123456".to_string()),
+            unattended_password: RwLock::new(None),
+            capture_source: RwLock::new(CaptureSourceKind::RealScreen),
+            allow_loopback_input: AtomicBool::new(false),
+            accepting: AtomicBool::new(true),
+            active_sessions: AtomicUsize::new(0),
+            download_dir: dir.clone(),
+            virtual_input: Arc::new(Mutex::new(VirtualInputState::default())),
+            events,
+        };
+        let displays = state.available_displays();
+        assert!(
+            displays
+                .iter()
+                .all(|d| d.id != nodex_platform::test_source::VIRTUAL_DISPLAY_ID),
+            "RealScreen mode must never advertise VIRTUAL_DISPLAY_ID (9999): {displays:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

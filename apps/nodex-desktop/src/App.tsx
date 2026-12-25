@@ -154,7 +154,7 @@ export default function App() {
       await invoke("open_macos_permission", { kind });
       showToast(
         kind === "screen"
-          ? "已向系统申请录屏权限并打开设置，勾选 NodeX 后请完全退出并重启应用"
+          ? "已申请录屏权限并打开设置。若更新重装后已勾选仍报错，请先点「-」移除再重新添加，并 ⌘Q 完全退出重启"
           : "已向系统申请辅助功能权限并打开设置，勾选 NodeX 后即可生效"
       );
     } catch (e) {
