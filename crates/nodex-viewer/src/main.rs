@@ -65,7 +65,7 @@ struct Args {
     secret_stdin: bool,
 
     /// Preferred video codec
-    #[arg(long, value_enum, default_value_t = CodecArg::Hevc)]
+    #[arg(long, value_enum, default_value_t = CodecArg::H264)]
     codec: CodecArg,
 
     /// Target FPS (30 / 60 / 120)
@@ -73,7 +73,7 @@ struct Args {
     fps: u32,
 
     /// Target bitrate in kbps
-    #[arg(long, default_value_t = 20_000)]
+    #[arg(long, default_value_t = 16_000)]
     bitrate_kbps: u32,
 
     /// Enable 4:4:4 crisp text mode hint

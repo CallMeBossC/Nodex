@@ -11,8 +11,9 @@ use chrono::Utc;
 use nodex_crypto::{Spake2Session, TrustedPeer};
 use nodex_platform::test_source::{VirtualInputInjector, VirtualTestSource, VIRTUAL_DISPLAY_ID};
 use nodex_platform::{
-    create_encoder, create_input_injector, create_screen_capturer, lock_screen, supported_codecs,
-    DisplayRect, InputInjector, ScreenCapturer,
+    create_encoder, create_input_injector, create_screen_capturer, ensure_virtual_display,
+    list_displays, lock_screen, supported_codecs, wake_display, CapturedFrame, DisplayRect,
+    InputInjector, ScreenCapturer,
 };
 use nodex_protocol::{
     AuthChallengeMode, AuthMessage, AuthSecretKind, ClipboardMessage, ControlMessage,
@@ -47,6 +48,23 @@ fn fast_frame_hash(bgra: &[u8]) -> u64 {
     }
     bgra.len().hash(&mut hasher);
     hasher.finish()
+}
+
+fn is_black_frame(bgra: &[u8]) -> bool {
+    let pixels = bgra.len() / 4;
+    if pixels == 0 {
+        return true;
+    }
+    let step = (pixels / 256).max(1);
+    let mut idx = 0usize;
+    while idx < pixels {
+        let base = idx * 4;
+        if bgra[base] > 3 || bgra[base + 1] > 3 || bgra[base + 2] > 3 {
+            return false;
+        }
+        idx += step;
+    }
+    true
 }
 
 fn sanitize_filename(raw: &str) -> String {
@@ -466,13 +484,18 @@ fn run_video_pipeline(
         }
     }
 
-    let update_rect = |cfg: &StreamConfig, src_name: &str, frame_w: u32, frame_h: u32| {
+    let mut live_displays = displays;
+    let update_rect = |cur_displays: &[nodex_protocol::DisplayDescriptor],
+                       cfg: &StreamConfig,
+                       src_name: &str,
+                       frame_w: u32,
+                       frame_h: u32| {
         if src_name == "screen" {
-            if let Some(d) = displays
+            if let Some(d) = cur_displays
                 .iter()
                 .find(|d| d.id == cfg.display_id)
-                .or_else(|| displays.iter().find(|d| d.is_primary))
-                .or_else(|| displays.first())
+                .or_else(|| cur_displays.iter().find(|d| d.is_primary))
+                .or_else(|| cur_displays.first())
             {
                 *active_display_rect.lock().unwrap() =
                     DisplayRect::new(d.origin_x, d.origin_y, d.logical_width, d.logical_height);
@@ -482,26 +505,45 @@ fn run_video_pipeline(
         *active_display_rect.lock().unwrap() = DisplayRect::new(0, 0, frame_w, frame_h);
     };
 
-    let build_capturer = |cfg: &StreamConfig| -> (Box<dyn ScreenCapturer>, String) {
-        if capture_source == CaptureSourceKind::RealScreen && cfg.display_id != VIRTUAL_DISPLAY_ID {
-            let target_w = cfg.max_width.min(1920);
-            let target_h = cfg.max_height.min(1080);
-            match create_screen_capturer(cfg.display_id, target_w, target_h, cfg.fps, cfg.show_cursor) {
-                Ok(cap) => return (cap, "screen".to_string()),
-                Err(e) => {
-                    warn!("Real screen capture unavailable ({e}); falling back to virtual canvas");
+    let build_capturer =
+        |cfg: &StreamConfig,
+         cur_displays: &mut Vec<nodex_protocol::DisplayDescriptor>|
+         -> (Box<dyn ScreenCapturer>, String) {
+            if capture_source == CaptureSourceKind::RealScreen && cfg.display_id != VIRTUAL_DISPLAY_ID
+            {
+                wake_display();
+                let target_w = cfg.max_width.min(1920);
+                let target_h = cfg.max_height.min(1080);
+                match create_screen_capturer(
+                    cfg.display_id,
+                    target_w,
+                    target_h,
+                    cfg.fps,
+                    cfg.show_cursor,
+                ) {
+                    Ok(cap) => {
+                        let refreshed = list_displays();
+                        if !refreshed.is_empty() {
+                            *cur_displays = refreshed;
+                        }
+                        return (cap, "screen".to_string());
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Real screen capture unavailable ({e}); falling back to virtual canvas"
+                        );
+                    }
                 }
             }
-        }
-        let w = cfg.max_width.clamp(640, 1920);
-        let h = cfg.max_height.clamp(360, 1080);
-        (
-            Box::new(VirtualTestSource::new(w, h, cfg.fps, virtual_input.clone())),
-            "virtual".to_string(),
-        )
-    };
+            let w = cfg.max_width.clamp(640, 1920);
+            let h = cfg.max_height.clamp(360, 1080);
+            (
+                Box::new(VirtualTestSource::new(w, h, cfg.fps, virtual_input.clone())),
+                "virtual".to_string(),
+            )
+        };
 
-    let (mut capturer, mut active_source_name) = build_capturer(&current_cfg);
+    let (mut capturer, mut active_source_name) = build_capturer(&current_cfg, &mut live_displays);
     let mut encoder = match create_encoder(
         current_cfg.max_width.clamp(640, 1920),
         current_cfg.max_height.clamp(360, 1080),
@@ -524,6 +566,10 @@ fn run_video_pipeline(
     let mut last_frame_hash: u64 = 0;
     let mut unchanged_streak: u32 = 0;
     let mut last_sent_at = Instant::now() - Duration::from_secs(1);
+    let mut last_frame: Option<CapturedFrame> = None;
+    let mut capture_started_at = Instant::now();
+    let mut got_non_black = false;
+    let mut headless_fallback_tried = false;
 
     while !stop_flag.load(Ordering::Relaxed) {
         // Hot-reconfigure if client changed quality/codec/display settings.
@@ -541,9 +587,12 @@ fn run_video_pipeline(
                     || next_cfg.fps != current_cfg.fps
                     || next_cfg.chroma_444 != current_cfg.chroma_444;
                 if need_new_capture {
-                    let (cap, src_name) = build_capturer(&next_cfg);
+                    let (cap, src_name) = build_capturer(&next_cfg, &mut live_displays);
                     capturer = cap;
                     active_source_name = src_name;
+                    last_frame = None;
+                    capture_started_at = Instant::now();
+                    got_non_black = false;
                 }
                 if need_new_encoder {
                     if let Ok(enc) = create_encoder(
@@ -565,20 +614,93 @@ fn run_video_pipeline(
             }
         }
 
+        let mut from_cache = false;
         let frame = match capturer.next_frame(100) {
-            Ok(Some(f)) => f,
-            Ok(None) => continue,
+            Ok(Some(f)) => {
+                if !is_black_frame(&f.bgra) {
+                    got_non_black = true;
+                }
+                last_frame = Some(f.clone());
+                if active_source_name == "screen"
+                    && !got_non_black
+                    && !headless_fallback_tried
+                    && capture_started_at.elapsed() >= Duration::from_secs(2)
+                {
+                    headless_fallback_tried = true;
+                    match ensure_virtual_display(1920, 1080, 60) {
+                        Ok(vd_id) => {
+                            info!(
+                                "Detected black/headless screen after 2s; switched to virtual display {vd_id}"
+                            );
+                            current_cfg.display_id = vd_id;
+                            let (cap, src_name) = build_capturer(&current_cfg, &mut live_displays);
+                            capturer = cap;
+                            active_source_name = src_name;
+                            last_frame = None;
+                            capture_started_at = Instant::now();
+                            force_keyframe.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                        Err(e) => warn!("headless virtual display auto-recovery failed: {e}"),
+                    }
+                }
+                f
+            }
+            Ok(None) => {
+                if active_source_name == "screen"
+                    && !got_non_black
+                    && !headless_fallback_tried
+                    && capture_started_at.elapsed() >= Duration::from_secs(2)
+                {
+                    headless_fallback_tried = true;
+                    match ensure_virtual_display(1920, 1080, 60) {
+                        Ok(vd_id) => {
+                            info!(
+                                "No screen frames received after 2s; switched to virtual display {vd_id}"
+                            );
+                            current_cfg.display_id = vd_id;
+                            let (cap, src_name) = build_capturer(&current_cfg, &mut live_displays);
+                            capturer = cap;
+                            active_source_name = src_name;
+                            last_frame = None;
+                            capture_started_at = Instant::now();
+                            force_keyframe.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                        Err(e) => warn!("headless virtual display auto-recovery failed: {e}"),
+                    }
+                }
+                let needs_refresh =
+                    force_keyframe.load(Ordering::Relaxed) || last_sent_at.elapsed() >= Duration::from_secs(1);
+                if needs_refresh {
+                    if let Some(mut cached) = last_frame.clone() {
+                        cached.pts_us = cached.pts_us.saturating_add(16_666);
+                        from_cache = true;
+                        cached
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
             Err(e) => {
                 warn!("capture error: {e}");
                 break;
             }
         };
 
-        update_rect(&current_cfg, &active_source_name, frame.width, frame.height);
+        update_rect(
+            &live_displays,
+            &current_cfg,
+            &active_source_name,
+            frame.width,
+            frame.height,
+        );
 
         let kf = force_keyframe.swap(false, Ordering::Relaxed);
         let h = fast_frame_hash(&frame.bgra);
-        if !kf && h == last_frame_hash {
+        if !kf && !from_cache && h == last_frame_hash {
             unchanged_streak = unchanged_streak.saturating_add(1);
             // Smart VFR: after 30 identical frames, throttle to ~5fps keepalive to save CPU/Wi-Fi.
             if unchanged_streak > 30 && last_sent_at.elapsed() < Duration::from_millis(200) {
@@ -648,6 +770,7 @@ async fn handle_input_stream(
             create_input_injector()
         };
 
+    let mut last_wake_at: Option<Instant> = None;
     while let Ok(event) = read_framed::<InputEvent>(&mut recv).await {
         // Loopback safety guard: never hijack real macOS/Win/Linux mouse unless explicitly allowed.
         if capture_source == CaptureSourceKind::RealScreen
@@ -655,6 +778,14 @@ async fn handle_input_stream(
             && !state.allow_loopback_input.load(Ordering::Relaxed)
         {
             continue;
+        }
+        if capture_source == CaptureSourceKind::RealScreen
+            && last_wake_at
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true)
+        {
+            wake_display();
+            last_wake_at = Some(Instant::now());
         }
         let rect = *display_rect.lock().unwrap();
         let _ = injector.inject(&event, rect);

@@ -117,6 +117,20 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
+pub fn negotiate_codecs(host_codecs: &[VideoCodec], local_codecs: &[VideoCodec]) -> Vec<VideoCodec> {
+    let mut common = Vec::new();
+    for c in local_codecs {
+        if host_codecs.contains(c) && !common.contains(c) {
+            common.push(*c);
+        }
+    }
+    if common.is_empty() {
+        vec![VideoCodec::H264]
+    } else {
+        common
+    }
+}
+
 pub fn spawn_client_thread(
     opts: ViewerConnectOptions,
     shared: SharedViewerState,
@@ -314,9 +328,10 @@ async fn run_client_session(
     }
 
     let mut start_cfg = opts.initial_stream.clone();
-    // Auto-negotiate codec against host's supported codecs
-    if !host_codecs.is_empty() && !host_codecs.contains(&start_cfg.codec) {
-        start_cfg.codec = host_codecs[0];
+    // Auto-negotiate codec against BOTH host's and local client's supported codecs
+    let common_codecs = negotiate_codecs(&host_codecs, &nodex_platform::supported_codecs());
+    if !common_codecs.contains(&start_cfg.codec) {
+        start_cfg.codec = common_codecs[0];
     }
     if start_cfg.display_id == 0 {
         if let Some(primary) = displays
@@ -336,11 +351,7 @@ async fn run_client_session(
         t.server_name = server_name.clone();
         t.server_device_id = server_device_id.clone();
         t.capture_source = capture_source.clone();
-        t.supported_codecs = if host_codecs.is_empty() {
-            vec![VideoCodec::H264]
-        } else {
-            host_codecs.clone()
-        };
+        t.supported_codecs = common_codecs;
         t.codec = start_cfg.codec;
         t.displays = displays.clone();
         t.error = None;
@@ -483,7 +494,16 @@ async fn run_client_session(
     let vc_flag = video_closed.clone();
     let video_task = tokio::spawn(async move {
         let mut reassembler = FrameReassembler::default();
-        let mut decoder: Option<Box<dyn VideoDecoder>> = create_decoder(initial_codec).ok();
+        let mut decoder: Option<Box<dyn VideoDecoder>> = match create_decoder(initial_codec) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                warn!("create_decoder({:?}) failed: {e}", initial_codec);
+                shared_video.telemetry.lock().unwrap().error =
+                    Some(format!("解码器初始化失败 ({:?}): {e}", initial_codec));
+                wake_video();
+                None
+            }
+        };
         let mut active_codec = initial_codec;
         let mut stats_start = Instant::now();
         let mut frames_rx = 0u32;
@@ -500,7 +520,19 @@ async fn run_client_session(
             match reassembler.push_datagram(&dgram) {
                 Ok(Some(frame)) => {
                     if frame.codec != active_codec || decoder.is_none() {
-                        decoder = create_decoder(frame.codec).ok();
+                        decoder = match create_decoder(frame.codec) {
+                            Ok(d) => {
+                                shared_video.telemetry.lock().unwrap().error = None;
+                                Some(d)
+                            }
+                            Err(e) => {
+                                warn!("create_decoder({:?}) failed: {e}", frame.codec);
+                                shared_video.telemetry.lock().unwrap().error =
+                                    Some(format!("解码器初始化失败 ({:?}): {e}", frame.codec));
+                                wake_video();
+                                None
+                            }
+                        };
                         active_codec = frame.codec;
                     }
                     if let Some(dec) = decoder.as_mut() {
@@ -727,4 +759,28 @@ async fn send_dropped_file(
         on_wake();
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiate_codecs_intersects_host_and_local() {
+        assert_eq!(
+            negotiate_codecs(&[VideoCodec::Hevc, VideoCodec::H264], &[VideoCodec::H264]),
+            vec![VideoCodec::H264]
+        );
+        assert_eq!(
+            negotiate_codecs(
+                &[VideoCodec::Hevc, VideoCodec::H264],
+                &[VideoCodec::Hevc, VideoCodec::H264]
+            ),
+            vec![VideoCodec::Hevc, VideoCodec::H264]
+        );
+        assert_eq!(
+            negotiate_codecs(&[VideoCodec::Hevc], &[VideoCodec::H264]),
+            vec![VideoCodec::H264]
+        );
+    }
 }

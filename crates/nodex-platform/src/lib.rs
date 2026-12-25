@@ -147,6 +147,54 @@ pub fn lock_screen() -> Result<()> {
     }
 }
 
+pub fn wake_display() {
+    #[cfg(target_os = "macos")]
+    {
+        macos::wake_display();
+    }
+}
+
+pub fn has_physical_display() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::has_physical_display();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        !list_displays().is_empty()
+    }
+}
+
+pub fn ensure_virtual_display(width: u32, height: u32, fps: u32) -> Result<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::ensure_virtual_display(width, height, fps);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (width, height, fps);
+        Err(anyhow::anyhow!("virtual display is only supported on macOS"))
+    }
+}
+
+pub fn destroy_virtual_display() {
+    #[cfg(target_os = "macos")]
+    {
+        macos::destroy_virtual_display();
+    }
+}
+
+pub fn virtual_display_id() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::virtual_display_id();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 pub fn list_displays() -> Vec<DisplayDescriptor> {
     #[cfg(target_os = "macos")]
     {

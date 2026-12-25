@@ -37,6 +37,8 @@ export interface HostStatusSnapshot {
   capture_source: "virtual_test_canvas" | "real_screen";
   allow_loopback_input: boolean;
   active_sessions: number;
+  virtual_display_active: boolean;
+  has_physical_display: boolean;
   permissions: PermissionStatus;
   displays: DisplayDescriptor[];
   trusted_peers: TrustedPeer[];
@@ -68,9 +70,9 @@ export interface FileTransferProgress {
 }
 
 export interface ViewerPreferences {
-  codec: "hevc" | "h264";
+  codec: "h264" | "hevc";
   fps: 30 | 60 | 120;
   bitrateKbps: number;
   chroma444: boolean;
-  theme: "dark" | "light";
+  theme: "light" | "dark";
 }

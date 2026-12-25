@@ -21,6 +21,7 @@ struct NodeXDisplayInfo {
     logical_width: u32,
     logical_height: u32,
     is_primary: i32,
+    is_virtual: i32,
 }
 
 type FrameCb = extern "C" fn(*mut c_void, *const u8, u32, u32, u64);
@@ -32,6 +33,11 @@ extern "C" {
     fn nodex_macos_open_settings(kind: i32) -> i32;
     fn nodex_macos_list_displays(out: *mut NodeXDisplayInfo, max_count: i32) -> i32;
     fn nodex_macos_lock_screen();
+    fn nodex_macos_wake_display();
+    fn nodex_macos_has_physical_display() -> i32;
+    fn nodex_macos_ensure_virtual_display(width: u32, height: u32, fps: u32) -> u32;
+    fn nodex_macos_destroy_virtual_display();
+    fn nodex_macos_virtual_display_id() -> u32;
 
     fn nodex_sc_start(
         display_id: u32,
@@ -110,6 +116,36 @@ pub fn lock_screen() -> Result<()> {
     Ok(())
 }
 
+pub fn wake_display() {
+    unsafe { nodex_macos_wake_display() };
+}
+
+pub fn has_physical_display() -> bool {
+    unsafe { nodex_macos_has_physical_display() != 0 }
+}
+
+pub fn ensure_virtual_display(width: u32, height: u32, fps: u32) -> Result<u32> {
+    let id = unsafe { nodex_macos_ensure_virtual_display(width, height, fps) };
+    if id == 0 {
+        Err(anyhow!("failed to create macOS virtual display via CGVirtualDisplay"))
+    } else {
+        Ok(id)
+    }
+}
+
+pub fn destroy_virtual_display() {
+    unsafe { nodex_macos_destroy_virtual_display() };
+}
+
+pub fn virtual_display_id() -> Option<u32> {
+    let id = unsafe { nodex_macos_virtual_display_id() };
+    if id == 0 {
+        None
+    } else {
+        Some(id)
+    }
+}
+
 pub fn list_displays() -> Vec<DisplayDescriptor> {
     let mut raw = [NodeXDisplayInfo::default(); 16];
     let count = unsafe { nodex_macos_list_displays(raw.as_mut_ptr(), 16) };
@@ -119,21 +155,27 @@ pub fn list_displays() -> Vec<DisplayDescriptor> {
     raw[..count as usize]
         .iter()
         .enumerate()
-        .map(|(idx, d)| DisplayDescriptor {
-            id: d.display_id,
-            name: if d.is_primary != 0 {
+        .map(|(idx, d)| {
+            let is_virtual = d.is_virtual != 0;
+            let name = if is_virtual {
+                format!("虚拟显示器 ({}×{})", d.pixel_width, d.pixel_height)
+            } else if d.is_primary != 0 {
                 format!("主显示器 {} ({}×{})", idx + 1, d.pixel_width, d.pixel_height)
             } else {
                 format!("显示器 {} ({}×{})", idx + 1, d.pixel_width, d.pixel_height)
-            },
-            origin_x: d.origin_x,
-            origin_y: d.origin_y,
-            width: d.pixel_width,
-            height: d.pixel_height,
-            logical_width: d.logical_width,
-            logical_height: d.logical_height,
-            is_primary: d.is_primary != 0,
-            is_virtual: false,
+            };
+            DisplayDescriptor {
+                id: d.display_id,
+                name,
+                origin_x: d.origin_x,
+                origin_y: d.origin_y,
+                width: d.pixel_width,
+                height: d.pixel_height,
+                logical_width: d.logical_width,
+                logical_height: d.logical_height,
+                is_primary: d.is_primary != 0,
+                is_virtual,
+            }
         })
         .collect()
 }
@@ -719,5 +761,37 @@ mod tests {
     #[test]
     fn videotoolbox_hevc_roundtrip() {
         run_roundtrip(VideoCodec::Hevc);
+    }
+
+    #[test]
+    fn videotoolbox_h264_to_openh264_decoder_roundtrip() {
+        let input_state = Arc::new(Mutex::new(VirtualInputState::default()));
+        let mut source = VirtualTestSource::new(1280, 720, 60, input_state);
+        let mut encoder = VtEncoder::new(1280, 720, VideoCodec::H264, 60, 12_000, false).unwrap();
+        let mut decoder = crate::software_h264::OpenH264Decoder::new().unwrap();
+
+        let mut decoded_count = 0usize;
+        for i in 0..10 {
+            let frame = source.render_frame_now();
+            let pkt = encoder
+                .encode(&frame, i == 0)
+                .unwrap()
+                .expect("VideoToolbox H.264 encoder should emit packet");
+            if let Some(decoded) = decoder.decode(&pkt.data, pkt.pts_us).unwrap() {
+                assert_eq!(decoded.width, 1280);
+                assert_eq!(decoded.height, 720);
+                assert_eq!(decoded.bgra.len(), 1280 * 720 * 4);
+                let sample_diff = decoded.bgra[0]
+                    .abs_diff(decoded.bgra[decoded.bgra.len() / 2])
+                    .max(decoded.bgra[1].abs_diff(decoded.bgra[decoded.bgra.len() / 2 + 1]));
+                assert!(sample_diff > 5, "decoded frame looks uniform/blank");
+                decoded_count += 1;
+            }
+        }
+        assert!(
+            decoded_count >= 8,
+            "expected at least 8 VideoToolbox->OpenH264 decoded frames, got {decoded_count}"
+        );
+        println!("[VT H.264 -> OpenH264] decoded={decoded_count}/10");
     }
 }

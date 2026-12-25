@@ -16,15 +16,22 @@ typedef struct {
     uint32_t logical_width;
     uint32_t logical_height;
     int32_t is_primary;
+    int32_t is_virtual;
 } NodeXDisplayInfo;
 
 // Permissions & Displays
 int32_t nodex_macos_has_screen_permission(void);
 int32_t nodex_macos_request_screen_permission(void);
 int32_t nodex_macos_has_accessibility_permission(void);
+int32_t nodex_macos_request_accessibility_permission(void);
 int32_t nodex_macos_open_settings(int32_t kind); // 0 = screen recording, 1 = accessibility
 int32_t nodex_macos_list_displays(NodeXDisplayInfo *out, int32_t max_count);
 void nodex_macos_lock_screen(void);
+void nodex_macos_wake_display(void);
+int32_t nodex_macos_has_physical_display(void);
+uint32_t nodex_macos_ensure_virtual_display(uint32_t width, uint32_t height, uint32_t fps);
+void nodex_macos_destroy_virtual_display(void);
+uint32_t nodex_macos_virtual_display_id(void);
 
 // ScreenCaptureKit
 typedef void (*NodeXFrameCallback)(

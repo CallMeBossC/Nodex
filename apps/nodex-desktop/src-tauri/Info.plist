@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>NodeX 需要屏幕录制权限，以便在局域网远程控制时共享本机画面。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>NodeX 需要访问本地网络，以便自动发现并连接局域网内的其他设备。</string>
+</dict>
+</plist>

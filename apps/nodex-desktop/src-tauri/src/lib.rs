@@ -136,6 +136,17 @@ fn set_loopback_input(state: State<'_, AppState>, enabled: bool) -> HostStatusSn
 }
 
 #[tauri::command]
+fn set_virtual_display(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<HostStatusSnapshot, String> {
+    state
+        .host
+        .set_virtual_display(enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn revoke_trusted_peer(
     state: State<'_, AppState>,
     fingerprint: String,
@@ -706,7 +717,7 @@ pub fn run() {
         HostConfig {
             bind_addr: format!("0.0.0.0:{DEFAULT_PORT}").parse().unwrap(),
             data_dir: data_dir.clone(),
-            capture_source: CaptureSourceKind::VirtualTestCanvas,
+            capture_source: CaptureSourceKind::RealScreen,
             initial_pairing_code: None,
             unattended_password: None,
             allow_loopback_input: false,
@@ -720,7 +731,7 @@ pub fn run() {
             HostConfig {
                 bind_addr: "0.0.0.0:0".parse().unwrap(),
                 data_dir: data_dir.clone(),
-                capture_source: CaptureSourceKind::VirtualTestCanvas,
+                capture_source: CaptureSourceKind::RealScreen,
                 initial_pairing_code: None,
                 unattended_password: None,
                 allow_loopback_input: false,
@@ -749,6 +760,7 @@ pub fn run() {
             set_capture_source,
             set_unattended_password,
             set_loopback_input,
+            set_virtual_display,
             revoke_trusted_peer,
             open_macos_permission,
             pick_file_dialog,

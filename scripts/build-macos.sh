@@ -26,6 +26,9 @@ npx tauri build -c src-tauri/tauri.bundle.conf.json --bundles app
 APP_BUNDLE="$ROOT_DIR/target/release/bundle/macos/NodeX.app"
 DMG_OUT="$DIST_DIR/NodeX_${VERSION}_macos_aarch64.dmg"
 
+echo "==> [macOS] Ad-hoc signing NodeX.app bundle (binding Info.plist for macOS TCC)..."
+codesign --force --deep --sign - "$APP_BUNDLE"
+
 echo "==> [macOS] Packaging DMG via hdiutil (Finder-free, CI-safe)..."
 STAGE_DIR="$(mktemp -d)"
 cp -R "$APP_BUNDLE" "$STAGE_DIR/NodeX.app"

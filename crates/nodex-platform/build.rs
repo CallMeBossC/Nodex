@@ -23,6 +23,7 @@ fn main() {
             "AppKit",
             "Foundation",
             "IOSurface",
+            "IOKit",
         ] {
             println!("cargo:rustc-link-lib=framework={fw}");
         }

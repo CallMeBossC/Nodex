@@ -1,108 +1,258 @@
-import { Moon, Sun } from "lucide-react";
-import type { ViewerPreferences } from "../types";
+import { useState } from "react";
+import { ChevronDown, ChevronRight, Moon, Sun } from "lucide-react";
+import type { HostStatusSnapshot, ViewerPreferences } from "../types";
 
 interface SettingsPanelProps {
   prefs: ViewerPreferences;
+  hostStatus: HostStatusSnapshot | null;
   onChange: (next: ViewerPreferences) => void;
+  onSetSource: (source: "virtual" | "screen") => void;
+  onSetLoopbackInput: (enabled: boolean) => void;
+  onConnectLoopback?: () => void;
 }
 
-export function SettingsPanel({ prefs, onChange }: SettingsPanelProps) {
+const QUALITY_PRESETS: {
+  id: string;
+  title: string;
+  subtitle: string;
+  bitrateKbps: number;
+  fps: 30 | 60;
+}[] = [
+  {
+    id: "smooth",
+    title: "流畅",
+    subtitle: "8 Mbps · 30 FPS",
+    bitrateKbps: 8_000,
+    fps: 30,
+  },
+  {
+    id: "hd",
+    title: "高清（推荐）",
+    subtitle: "16 Mbps · 60 FPS",
+    bitrateKbps: 16_000,
+    fps: 60,
+  },
+  {
+    id: "ultra",
+    title: "原画",
+    subtitle: "32 Mbps · 60 FPS",
+    bitrateKbps: 32_000,
+    fps: 60,
+  },
+];
+
+export function SettingsPanel({
+  prefs,
+  hostStatus,
+  onChange,
+  onSetSource,
+  onSetLoopbackInput,
+  onConnectLoopback,
+}: SettingsPanelProps) {
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
   const isLight = prefs.theme === "light";
-  const card = isLight ? "bg-white border-slate-200 shadow-sm" : "bg-[#121926]/90 border-slate-800";
+  const card = isLight
+    ? "bg-white border-slate-200 shadow-xs"
+    : "bg-[#1a2234] border-slate-800";
   const textMain = isLight ? "text-slate-900" : "text-slate-100";
   const textSub = isLight ? "text-slate-500" : "text-slate-400";
+
+  const activePill = isLight
+    ? "border-blue-500 bg-blue-50 text-blue-700"
+    : "border-blue-500 bg-blue-500/15 text-blue-300";
+  const idlePill = isLight
+    ? "border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 hover:bg-slate-100"
+    : "border-slate-700 bg-slate-900/50 text-slate-400 hover:text-slate-200";
 
   return (
     <div className="space-y-5">
       <div>
-        <h1 className={`text-xl font-bold tracking-tight ${textMain}`}>偏好设置</h1>
-        <p className={`mt-1 text-xs ${textSub}`}>
-          配置默认远控画质、硬件编码器与界面外观（远控会话中也可实时热切换）
+        <h1 className={`text-lg font-bold tracking-tight ${textMain}`}>设置</h1>
+        <p className={`mt-0.5 text-xs ${textSub}`}>
+          调整默认画面预设与界面外观
         </p>
       </div>
 
-      <div className={`rounded-2xl border p-6 space-y-5 ${card}`}>
+      {/* Quality & Appearance Card */}
+      <div className={`rounded-2xl border p-6 space-y-6 ${card}`}>
         <div>
-          <p className={`text-xs font-medium mb-2 ${textMain}`}>默认视频编码</p>
-          <div className="flex gap-2.5">
-            {(["hevc", "h264"] as const).map((codec) => (
-              <button
-                key={codec}
-                onClick={() => onChange({ ...prefs, codec })}
-                className={`rounded-xl border px-4 py-2 text-xs font-medium transition cursor-pointer ${
-                  prefs.codec === codec
-                    ? "border-cyan-500 bg-cyan-500/15 text-cyan-300"
-                    : "border-slate-700 bg-slate-800/40 text-slate-400 hover:text-white"
-                }`}
-              >
-                {codec === "hevc" ? "HEVC (推荐 · 更清晰低码率)" : "H.264 (极致兼容性)"}
-              </button>
-            ))}
+          <p className={`text-xs font-semibold mb-2.5 ${textMain}`}>画面预设</p>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            {QUALITY_PRESETS.map((preset) => {
+              const active =
+                prefs.bitrateKbps === preset.bitrateKbps && prefs.fps === preset.fps;
+              return (
+                <button
+                  key={preset.id}
+                  onClick={() =>
+                    onChange({
+                      ...prefs,
+                      bitrateKbps: preset.bitrateKbps,
+                      fps: preset.fps,
+                    })
+                  }
+                  className={`rounded-xl border px-4 py-3 text-left transition cursor-pointer ${
+                    active ? activePill : idlePill
+                  }`}
+                >
+                  <div className="text-xs font-semibold">{preset.title}</div>
+                  <div className="mt-0.5 text-[11px] opacity-80">{preset.subtitle}</div>
+                </button>
+              );
+            })}
           </div>
         </div>
 
-        <div>
-          <p className={`text-xs font-medium mb-2 ${textMain}`}>默认帧率上限</p>
-          <div className="flex gap-2.5">
-            {([30, 60, 120] as const).map((fps) => (
-              <button
-                key={fps}
-                onClick={() => onChange({ ...prefs, fps })}
-                className={`rounded-xl border px-4 py-2 text-xs font-medium transition cursor-pointer ${
-                  prefs.fps === fps
-                    ? "border-cyan-500 bg-cyan-500/15 text-cyan-300"
-                    : "border-slate-700 bg-slate-800/40 text-slate-400 hover:text-white"
-                }`}
-              >
-                {fps} FPS
-              </button>
-            ))}
+        <div
+          className={`flex items-center justify-between border-t pt-5 ${
+            isLight ? "border-slate-100" : "border-slate-800"
+          }`}
+        >
+          <div>
+            <p className={`text-xs font-semibold ${textMain}`}>外观主题</p>
+            <p className={`mt-0.5 text-[11.5px] ${textSub}`}>默认使用清爽浅色界面</p>
           </div>
-        </div>
-
-        <div>
-          <p className={`text-xs font-medium mb-2 ${textMain}`}>默认码率预设</p>
-          <div className="flex gap-2.5">
-            {[
-              { label: "原画 40 Mbps", value: 40_000 },
-              { label: "超清 20 Mbps", value: 20_000 },
-              { label: "流畅 8 Mbps", value: 8_000 },
-            ].map((p) => (
-              <button
-                key={p.value}
-                onClick={() => onChange({ ...prefs, bitrateKbps: p.value })}
-                className={`rounded-xl border px-4 py-2 text-xs font-medium transition cursor-pointer ${
-                  prefs.bitrateKbps === p.value
-                    ? "border-cyan-500 bg-cyan-500/15 text-cyan-300"
-                    : "border-slate-700 bg-slate-800/40 text-slate-400 hover:text-white"
-                }`}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <label className={`flex items-center justify-between text-xs cursor-pointer ${textMain}`}>
-          <span>默认开启 4:4:4 真彩模式（文字与代码边缘更锐利）</span>
-          <input
-            type="checkbox"
-            checked={prefs.chroma444}
-            onChange={(e) => onChange({ ...prefs, chroma444: e.target.checked })}
-            className="h-4 w-4 accent-cyan-500"
-          />
-        </label>
-
-        <div className="flex items-center justify-between pt-2 border-t border-slate-700/40">
-          <span className={`text-xs font-medium ${textMain}`}>界面主题</span>
-          <button
-            onClick={() => onChange({ ...prefs, theme: isLight ? "dark" : "light" })}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-slate-700 cursor-pointer"
+          <div
+            className={`inline-flex rounded-xl border p-1 ${
+              isLight
+                ? "border-slate-200 bg-slate-100"
+                : "border-slate-700 bg-slate-900"
+            }`}
           >
-            {isLight ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
-            {isLight ? "切换深色" : "切换浅色"}
-          </button>
+            <button
+              onClick={() => onChange({ ...prefs, theme: "light" })}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                isLight
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Sun className="h-3.5 w-3.5" />
+              浅色
+            </button>
+            <button
+              onClick={() => onChange({ ...prefs, theme: "dark" })}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                !isLight
+                  ? "bg-slate-700 text-white shadow-xs"
+                  : "text-slate-500 hover:text-slate-800"
+              }`}
+            >
+              <Moon className="h-3.5 w-3.5" />
+              深色
+            </button>
+          </div>
         </div>
+      </div>
+
+      {/* Collapsible Advanced & Debug Card */}
+      <div className={`rounded-2xl border overflow-hidden ${card}`}>
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((v) => !v)}
+          className={`flex w-full items-center justify-between px-6 py-4 text-left text-xs font-semibold transition cursor-pointer ${textMain} ${
+            isLight ? "hover:bg-slate-50" : "hover:bg-slate-800/40"
+          }`}
+        >
+          <span>高级与调试</span>
+          {advancedOpen ? (
+            <ChevronDown className="h-4 w-4 text-slate-400" />
+          ) : (
+            <ChevronRight className="h-4 w-4 text-slate-400" />
+          )}
+        </button>
+
+        {advancedOpen && (
+          <div
+            className={`space-y-5 border-t px-6 py-5 ${
+              isLight ? "border-slate-100" : "border-slate-800"
+            }`}
+          >
+            <div>
+              <p className={`text-xs font-semibold mb-2 ${textMain}`}>默认视频编码器</p>
+              <div className="flex flex-wrap gap-2.5">
+                <button
+                  onClick={() => onChange({ ...prefs, codec: "h264" })}
+                  className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition cursor-pointer ${
+                    prefs.codec === "h264" ? activePill : idlePill
+                  }`}
+                >
+                  H.264（跨平台推荐）
+                </button>
+                <button
+                  onClick={() => onChange({ ...prefs, codec: "hevc" })}
+                  className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition cursor-pointer ${
+                    prefs.codec === "hevc" ? activePill : idlePill
+                  }`}
+                >
+                  HEVC（仅 Mac 互连）
+                </button>
+              </div>
+            </div>
+
+            <label
+              className={`flex items-center justify-between text-xs cursor-pointer ${textMain}`}
+            >
+              <span>4:4:4 真彩模式（文字边缘更锐利）</span>
+              <input
+                type="checkbox"
+                checked={prefs.chroma444}
+                onChange={(e) => onChange({ ...prefs, chroma444: e.target.checked })}
+                className="h-4 w-4 accent-blue-600"
+              />
+            </label>
+
+            {hostStatus && (
+              <div
+                className={`space-y-3 border-t pt-4 ${
+                  isLight ? "border-slate-100" : "border-slate-800"
+                }`}
+              >
+                <p className={`text-xs font-semibold ${textMain}`}>本机采集源</p>
+                <div className="flex flex-wrap gap-2.5">
+                  <button
+                    onClick={() => onSetSource("screen")}
+                    className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition cursor-pointer ${
+                      hostStatus.capture_source === "real_screen" ? activePill : idlePill
+                    }`}
+                  >
+                    真实屏幕采集
+                  </button>
+                  <button
+                    onClick={() => onSetSource("virtual")}
+                    className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition cursor-pointer ${
+                      hostStatus.capture_source === "virtual_test_canvas" ? activePill : idlePill
+                    }`}
+                  >
+                    虚拟测试画布
+                  </button>
+                </div>
+                <label className={`flex items-center gap-2 text-xs cursor-pointer ${textSub}`}>
+                  <input
+                    type="checkbox"
+                    checked={hostStatus.allow_loopback_input}
+                    onChange={(e) => onSetLoopbackInput(e.target.checked)}
+                    className="accent-blue-600"
+                  />
+                  允许本机回环向真实屏幕注入键鼠（默认关闭）
+                </label>
+                {onConnectLoopback && (
+                  <button
+                    onClick={onConnectLoopback}
+                    className={`rounded-xl border px-4 py-2 text-xs font-medium transition cursor-pointer ${
+                      isLight
+                        ? "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                        : "border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+                    }`}
+                  >
+                    打开本机回环测试窗口
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

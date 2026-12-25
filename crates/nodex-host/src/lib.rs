@@ -83,6 +83,8 @@ pub struct HostStatusSnapshot {
     pub capture_source: CaptureSourceKind,
     pub allow_loopback_input: bool,
     pub active_sessions: usize,
+    pub virtual_display_active: bool,
+    pub has_physical_display: bool,
     pub permissions: PermissionStatus,
     pub displays: Vec<DisplayDescriptor>,
     pub trusted_peers: Vec<TrustedPeer>,
@@ -172,6 +174,15 @@ impl HostHandle {
         self.state.allow_loopback_input.store(allow, Ordering::Relaxed);
     }
 
+    pub fn set_virtual_display(&self, enabled: bool) -> Result<HostStatusSnapshot> {
+        if enabled {
+            nodex_platform::ensure_virtual_display(1920, 1080, 60)?;
+        } else {
+            nodex_platform::destroy_virtual_display();
+        }
+        Ok(self.status())
+    }
+
     pub fn set_accepting(&self, enabled: bool) {
         self.state.accepting.store(enabled, Ordering::Relaxed);
         if let Some(disc) = &self.discovery {
@@ -221,6 +232,8 @@ impl HostHandle {
             capture_source: *self.state.capture_source.read().unwrap(),
             allow_loopback_input: self.state.allow_loopback_input.load(Ordering::Relaxed),
             active_sessions: self.state.active_sessions.load(Ordering::Relaxed),
+            virtual_display_active: nodex_platform::virtual_display_id().is_some(),
+            has_physical_display: nodex_platform::has_physical_display(),
             permissions: check_permissions(),
             displays: self.state.available_displays(),
             trusted_peers: self.state.trust_store.list(),
@@ -232,6 +245,7 @@ impl HostHandle {
         if let Some(disc) = &self.discovery {
             disc.unadvertise();
         }
+        nodex_platform::destroy_virtual_display();
         self.server.close();
     }
 }
@@ -254,6 +268,14 @@ impl HostRuntime {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(generate_pairing_code);
+
+        if config.capture_source == CaptureSourceKind::RealScreen
+            && !nodex_platform::has_physical_display()
+        {
+            if let Err(e) = nodex_platform::ensure_virtual_display(1920, 1080, 60) {
+                warn!("auto virtual display skipped: {e}");
+            }
+        }
 
         if config.enable_mdns {
             if let Some(disc) = &discovery {

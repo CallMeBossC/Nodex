@@ -176,8 +176,8 @@ impl GpuRenderer {
             egui_renderer,
             hud: HudState::new(initial_cfg, is_loopback),
         };
-        // Seed a dark 1x1 placeholder texture so render pass always has valid bindings.
-        let seed = [20u8, 15, 11, 255];
+        // Seed a light placeholder texture so render pass always has valid bindings.
+        let seed = [250u8, 247, 245, 255];
         this.upload_bgra(1, 1, &seed);
         Ok(this)
     }
@@ -343,7 +343,23 @@ impl GpuRenderer {
         self.egui_renderer
             .update_buffers(&self.device, &self.queue, &mut encoder, &tris, &screen_desc);
 
-        // Pass 1: Clear + draw aspect-fitted remote video quad
+        // Pass 1: Clear + draw aspect-fitted remote video quad once real frames arrive
+        let has_video = self.video_size.0 > 1 && self.video_size.1 > 1;
+        let clear_color = if has_video {
+            wgpu::Color {
+                r: 0.06,
+                g: 0.09,
+                b: 0.14,
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color {
+                r: 0.945,
+                g: 0.961,
+                b: 0.976,
+                a: 1.0,
+            }
+        };
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nodex-video-pass"),
@@ -351,12 +367,7 @@ impl GpuRenderer {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.043,
-                            g: 0.059,
-                            b: 0.090,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -367,12 +378,14 @@ impl GpuRenderer {
                 multiview_mask: None,
             });
 
-            let (vx, vy, vw, vh) = self.video_viewport_rect();
-            rpass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
-            rpass.set_pipeline(&self.pipeline);
-            if let Some(bg) = &self.video_bind_group {
-                rpass.set_bind_group(0, bg, &[]);
-                rpass.draw(0..3, 0..1);
+            if has_video {
+                let (vx, vy, vw, vh) = self.video_viewport_rect();
+                rpass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                rpass.set_pipeline(&self.pipeline);
+                if let Some(bg) = &self.video_bind_group {
+                    rpass.set_bind_group(0, bg, &[]);
+                    rpass.draw(0..3, 0..1);
+                }
             }
         }
 
