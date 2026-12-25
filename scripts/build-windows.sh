@@ -21,9 +21,9 @@ echo "==> [Windows] Cross-packaging Tauri NSIS installer..."
 cd "$ROOT_DIR/apps/nodex-desktop"
 npx tauri build -c src-tauri/tauri.bundle.conf.json --runner cargo-xwin --target "$TRIPLE" --bundles nsis
 
-NSIS_EXE="$(find "$ROOT_DIR/target/$TRIPLE/release/bundle/nsis" -name '*.exe' | head -n 1)"
+NSIS_EXE="$(find "$ROOT_DIR/target/$TRIPLE/release/bundle/nsis" -name "*_${VERSION}_*.exe" | head -n 1)"
 if [[ -z "$NSIS_EXE" ]]; then
-  echo "ERROR: NSIS installer .exe not found!"
+  echo "ERROR: NSIS installer for version ${VERSION} not found!"
   exit 1
 fi
 OUT_EXE="$DIST_DIR/NodeX_${VERSION}_windows_x64-setup.exe"

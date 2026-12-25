@@ -69,11 +69,11 @@ docker run --rm --platform "$PLATFORM" \
     echo "--> [Timing] tauri build ($BUNDLES):       $((T3 - T2))s"
 
     mkdir -p /workspace/dist-installers
-    DEB_FILE="$(find "$CARGO_TARGET_DIR/release/bundle/deb" -name "*.deb" 2>/dev/null | head -n 1 || true)"
+    DEB_FILE="$(find "$CARGO_TARGET_DIR/release/bundle/deb" -name "*_${VERSION}_*.deb" 2>/dev/null | head -n 1 || true)"
     if [[ -n "$DEB_FILE" ]]; then
       cp "$DEB_FILE" "/workspace/dist-installers/NodeX_${VERSION}_linux_amd64.deb"
     fi
-    AI_FILE="$(find "$CARGO_TARGET_DIR/release/bundle/appimage" -name "*.AppImage" 2>/dev/null | head -n 1 || true)"
+    AI_FILE="$(find "$CARGO_TARGET_DIR/release/bundle/appimage" -name "*_${VERSION}_*.AppImage" 2>/dev/null | head -n 1 || true)"
     if [[ -n "$AI_FILE" ]]; then
       cp "$AI_FILE" "/workspace/dist-installers/NodeX_${VERSION}_linux_amd64.AppImage"
     fi
