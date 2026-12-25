@@ -38,6 +38,7 @@ extern "C" {
     fn nodex_macos_ensure_virtual_display(width: u32, height: u32, fps: u32) -> u32;
     fn nodex_macos_destroy_virtual_display();
     fn nodex_macos_virtual_display_id() -> u32;
+    fn nodex_macos_clipboard_change_count() -> i64;
 
     fn nodex_sc_start(
         display_id: u32,
@@ -150,6 +151,15 @@ pub fn virtual_display_id() -> Option<u32> {
         None
     } else {
         Some(id)
+    }
+}
+
+pub fn clipboard_change_count() -> Option<i64> {
+    let v = unsafe { nodex_macos_clipboard_change_count() };
+    if v >= 0 {
+        Some(v)
+    } else {
+        None
     }
 }
 

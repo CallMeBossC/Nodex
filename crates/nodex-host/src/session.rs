@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use nodex_crypto::{Spake2Session, TrustedPeer};
+use nodex_platform::clipboard::{new_system_seeded, recommended_poll_interval};
 use nodex_platform::test_source::{VirtualInputInjector, VirtualTestSource, VIRTUAL_DISPLAY_ID};
 use nodex_platform::{
     create_encoder, create_input_injector, create_screen_capturer, ensure_virtual_display,
@@ -17,7 +18,8 @@ use nodex_platform::{
 };
 use nodex_protocol::{
     AuthChallengeMode, AuthMessage, AuthSecretKind, ClipboardMessage, ControlMessage,
-    FileTransferAck, FileTransferHeader, InputEvent, StreamConfig, StreamKind, TerminalMessage,
+    FileTransferAck, FileTransferHeader, InputEvent, KeyCode, StreamConfig, StreamKind,
+    TerminalMessage,
 };
 use nodex_transport::{
     extract_peer_fingerprint, read_framed, read_stream_kind, send_video_frame, write_framed,
@@ -30,12 +32,6 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::{CaptureSourceKind, HostEvent, HostSharedState};
-
-fn hash_str(s: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    s.hash(&mut hasher);
-    hasher.finish()
-}
 
 fn fast_frame_hash(bgra: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -286,6 +282,7 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
     let stop_streams = stop_flag.clone();
     let display_rect_streams = active_display_rect.clone();
     let capture_ready_streams = capture_ready.clone();
+    let clipboard_notify = Arc::new(tokio::sync::Notify::new());
     let stream_acceptor = tokio::spawn(async move {
         while !stop_streams.load(Ordering::Relaxed) {
             let Ok((send, mut recv)) = conn_streams.accept_bi().await else {
@@ -299,15 +296,25 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
                     let st = state_streams.clone();
                     let dr = display_rect_streams.clone();
                     let cr = capture_ready_streams.clone();
+                    let cb_n = clipboard_notify.clone();
                     tokio::spawn(async move {
-                        handle_input_stream(recv, st, dr, is_loopback_peer, capture_source, cr)
-                            .await;
+                        handle_input_stream(
+                            recv,
+                            st,
+                            dr,
+                            is_loopback_peer,
+                            capture_source,
+                            cr,
+                            cb_n,
+                        )
+                        .await;
                     });
                 }
                 StreamKind::Clipboard => {
-                    let _ = send.set_priority(-5);
+                    let _ = send.set_priority(5);
+                    let cb_n = clipboard_notify.clone();
                     tokio::spawn(async move {
-                        handle_clipboard_stream(send, recv).await;
+                        handle_clipboard_stream(send, recv, cb_n).await;
                     });
                 }
                 StreamKind::FileTransfer => {
@@ -915,6 +922,7 @@ async fn handle_input_stream(
     is_loopback_peer: bool,
     capture_source: CaptureSourceKind,
     capture_ready: Arc<AtomicBool>,
+    clipboard_notify: Arc<tokio::sync::Notify>,
 ) {
     let mut injector: Box<dyn InputInjector> =
         if capture_source == CaptureSourceKind::VirtualTestCanvas {
@@ -947,55 +955,69 @@ async fn handle_input_stream(
         }
         let rect = *display_rect.lock().unwrap();
         let _ = injector.inject(&event, rect);
+        if let InputEvent::Key {
+            key: KeyCode::C | KeyCode::X,
+            pressed: true,
+            modifiers,
+        } = event
+        {
+            if modifiers.ctrl || modifiers.meta {
+                let notify = clipboard_notify.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    notify.notify_one();
+                });
+            }
+        }
     }
 }
 
-async fn handle_clipboard_stream(mut send: SendStream, mut recv: RecvStream) {
-    let last_remote_hash = Arc::new(Mutex::new(0u64));
-    let last_local_hash = Arc::new(Mutex::new(0u64));
+async fn handle_clipboard_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    notify: Arc<tokio::sync::Notify>,
+) {
+    let sync = match tokio::task::spawn_blocking(new_system_seeded).await {
+        Ok(engine) => Arc::new(Mutex::new(engine)),
+        Err(e) => {
+            warn!("failed to initialize host clipboard sync: {e}");
+            return;
+        }
+    };
 
-    let lrh = last_remote_hash.clone();
-    let llh = last_local_hash.clone();
+    let sync_r = sync.clone();
     let reader = tokio::spawn(async move {
         while let Ok(msg) = read_framed::<ClipboardMessage>(&mut recv).await {
             let ClipboardMessage::Text(text) = msg;
-            let h = hash_str(&text);
-            if *llh.lock().unwrap() == h {
-                continue;
+            let s = sync_r.clone();
+            match tokio::task::spawn_blocking(move || s.lock().unwrap().apply_remote_text(&text))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => debug!("host clipboard apply failed: {e}"),
+                Err(e) => debug!("host clipboard apply task failed: {e}"),
             }
-            *lrh.lock().unwrap() = h;
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(text);
-                }
-            })
-            .await;
         }
     });
 
-    let mut tick = tokio::time::interval(Duration::from_millis(600));
+    let mut tick = tokio::time::interval(recommended_poll_interval());
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tick.tick().await;
-        let current = tokio::task::spawn_blocking(|| {
-            arboard::Clipboard::new()
-                .ok()
-                .and_then(|mut c| c.get_text().ok())
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(text) = current {
-            if !text.is_empty() && text.len() <= 256 * 1024 {
-                let h = hash_str(&text);
-                if h != *last_local_hash.lock().unwrap() && h != *last_remote_hash.lock().unwrap() {
-                    *last_local_hash.lock().unwrap() = h;
-                    if write_framed(&mut send, &ClipboardMessage::Text(text))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = notify.notified() => {}
+        }
+        let s = sync.clone();
+        let changed = tokio::task::spawn_blocking(move || s.lock().unwrap().poll_local_change())
+            .await
+            .ok()
+            .flatten();
+        if let Some(text) = changed {
+            if write_framed(&mut send, &ClipboardMessage::Text(text))
+                .await
+                .is_err()
+            {
+                break;
             }
         }
     }

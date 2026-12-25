@@ -9,6 +9,9 @@ pub struct HudState {
     pub show_stats_overlay: bool,
     pub input_enabled: bool,
     pub swap_cmd_ctrl: bool,
+    pub swap_cmd_ctrl_auto: bool,
+    pub swap_cmd_ctrl_manual: bool,
+    pub last_synced_remote_os: String,
     pub clipboard_sync: bool,
     pub lock_on_disconnect: bool,
     pub current_cfg: StreamConfig,
@@ -23,11 +26,39 @@ impl HudState {
             show_stats_overlay: false,
             input_enabled: true,
             swap_cmd_ctrl: false,
+            swap_cmd_ctrl_auto: false,
+            swap_cmd_ctrl_manual: false,
+            last_synced_remote_os: String::new(),
             clipboard_sync: true,
             lock_on_disconnect: false,
             current_cfg: initial_cfg,
             is_loopback,
         }
+    }
+
+    pub fn sync_remote_os(&mut self, remote_os: &str) {
+        if remote_os.is_empty()
+            || self.swap_cmd_ctrl_manual
+            || self.last_synced_remote_os == remote_os
+        {
+            return;
+        }
+        let auto_swap = crate::keymap::should_auto_swap_cmd_ctrl(
+            nodex_discovery::local_os_name(),
+            remote_os,
+        );
+        self.swap_cmd_ctrl = auto_swap;
+        self.swap_cmd_ctrl_auto = auto_swap;
+        self.last_synced_remote_os = remote_os.to_string();
+    }
+}
+
+fn format_os_label(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        _ => "",
     }
 }
 
@@ -37,6 +68,7 @@ pub enum HudAction {
     RequestKeyFrame,
     LockRemoteScreen,
     SetClipboardSync(bool),
+    KeymapToggled,
     Disconnect,
 }
 
@@ -88,6 +120,7 @@ pub fn draw_hud(
     let amber = Color32::from_rgb(217, 119, 6);
     let danger = Color32::from_rgb(225, 29, 72);
 
+    hud.sync_remote_os(&tel.server_os);
     ctx.set_visuals(egui::Visuals::light());
 
     // Waiting / Connecting / No-frame-yet / Error centered card
@@ -364,16 +397,26 @@ pub fn draw_hud(
                     .inner_margin(egui::Margin::symmetric(16, 14))
                     .show(ui, |ui| {
                         ui.set_min_width(320.0);
-                        ui.label(
-                            RichText::new(if tel.server_name.is_empty() {
-                                "远程设备"
-                            } else {
-                                &tel.server_name
-                            })
-                            .size(13.5)
-                            .strong()
-                            .color(text_primary),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if tel.server_name.is_empty() {
+                                    "远程设备"
+                                } else {
+                                    &tel.server_name
+                                })
+                                .size(13.5)
+                                .strong()
+                                .color(text_primary),
+                            );
+                            let os_label = format_os_label(&tel.server_os);
+                            if !os_label.is_empty() {
+                                ui.label(
+                                    RichText::new(os_label)
+                                        .size(11.0)
+                                        .color(text_muted),
+                                );
+                            }
+                        });
                         if hud.is_loopback && tel.capture_source == "screen" {
                             ui.add_space(4.0);
                             ui.label(
@@ -443,7 +486,16 @@ pub fn draw_hud(
                             if ui.checkbox(&mut hud.clipboard_sync, "剪贴板同步").changed() {
                                 actions.push(HudAction::SetClipboardSync(hud.clipboard_sync));
                             }
-                            ui.checkbox(&mut hud.swap_cmd_ctrl, "Mac↔Win 键位");
+                            let keymap_label = if hud.swap_cmd_ctrl && hud.swap_cmd_ctrl_auto {
+                                "Mac↔Win 键位 (自动)"
+                            } else {
+                                "Mac↔Win 键位"
+                            };
+                            if ui.checkbox(&mut hud.swap_cmd_ctrl, keymap_label).changed() {
+                                hud.swap_cmd_ctrl_manual = true;
+                                hud.swap_cmd_ctrl_auto = false;
+                                actions.push(HudAction::KeymapToggled);
+                            }
                             ui.checkbox(&mut hud.show_stats_overlay, "性能浮窗");
                             ui.checkbox(&mut hud.lock_on_disconnect, "断开后锁屏");
                         });

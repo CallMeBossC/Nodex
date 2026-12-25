@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 
@@ -62,7 +62,7 @@ openh264 = { version = "0.9", features = ["source"] }
 portable-pty = "0.9"
 rfd = "0.15"
 x11rb = { version = "0.14", features = ["randr", "xtest"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Shutdown", "Win32_UI_HiDpi"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Shutdown", "Win32_UI_HiDpi", "Win32_System_DataExchange"] }
 
 # Rendering & windowing (pinned to egui-wgpu 0.38 <-> wgpu 30 <-> winit 0.30.13)
 egui = "0.38"

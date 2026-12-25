@@ -12,6 +12,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HDC, HGDIOBJ, HMONITOR,
     MONITORINFOEXW, SRCCOPY,
 };
+use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -100,6 +101,10 @@ pub fn lock_screen() -> Result<()> {
     } else {
         Err(anyhow!("LockWorkStation failed"))
     }
+}
+
+pub fn clipboard_change_count() -> Option<i64> {
+    Some(unsafe { GetClipboardSequenceNumber() as i64 })
 }
 
 pub struct WinScreenCapturer {
@@ -396,7 +401,7 @@ impl InputInjector for WinInputInjector {
                     return Ok(());
                 };
                 let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-                let mut flags = KEYEVENTF_SCANCODE;
+                let mut flags = if scan != 0 { KEYEVENTF_SCANCODE } else { 0 };
                 if !pressed {
                     flags |= KEYEVENTF_KEYUP;
                 }

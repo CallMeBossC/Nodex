@@ -69,8 +69,8 @@ pub async fn open_typed_bi_stream(
     let (mut send, recv) = conn.open_bi().await.context("open QUIC bi stream")?;
     let priority = match kind {
         StreamKind::Control | StreamKind::Input | StreamKind::Ping => 10,
-        StreamKind::Terminal => 5,
-        StreamKind::Clipboard | StreamKind::FileTransfer => -5,
+        StreamKind::Terminal | StreamKind::Clipboard => 5,
+        StreamKind::FileTransfer => -5,
     };
     let _ = send.set_priority(priority);
     write_stream_kind(&mut send, kind).await?;

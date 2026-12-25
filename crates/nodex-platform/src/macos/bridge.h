@@ -32,6 +32,7 @@ int32_t nodex_macos_has_physical_display(void);
 uint32_t nodex_macos_ensure_virtual_display(uint32_t width, uint32_t height, uint32_t fps);
 void nodex_macos_destroy_virtual_display(void);
 uint32_t nodex_macos_virtual_display_id(void);
+int64_t nodex_macos_clipboard_change_count(void);
 
 // ScreenCaptureKit
 typedef void (*NodeXFrameCallback)(

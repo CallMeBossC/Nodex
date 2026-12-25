@@ -1,5 +1,3 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -9,6 +7,7 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use nodex_crypto::{DeviceIdentity, Spake2Session, TrustStore, TrustedPeer};
 use nodex_discovery::local_hostname;
+use nodex_platform::clipboard::{new_system_seeded, recommended_poll_interval};
 use nodex_platform::{create_decoder, DecodedFrame, VideoDecoder};
 use nodex_protocol::{
     AuthChallengeMode, AuthMessage, AuthSecretKind, ClipboardMessage, ControlMessage,
@@ -40,6 +39,7 @@ pub struct SessionTelemetry {
     pub status_text: String,
     pub server_name: String,
     pub server_device_id: String,
+    pub server_os: String,
     pub capture_source: String,
     pub supported_codecs: Vec<VideoCodec>,
     pub rtt_ms: f32,
@@ -65,6 +65,7 @@ impl Default for SessionTelemetry {
             status_text: "正在连接被控端…".to_string(),
             server_name: String::new(),
             server_device_id: String::new(),
+            server_os: String::new(),
             capture_source: "virtual".to_string(),
             supported_codecs: vec![VideoCodec::H264],
             rtt_ms: 0.0,
@@ -91,6 +92,7 @@ pub enum ClientCommand {
     RequestKeyFrame,
     LockRemoteScreen,
     SetClipboardSync(bool),
+    SyncClipboardNow,
     SendFile(PathBuf),
     Disconnect,
 }
@@ -109,12 +111,6 @@ impl Default for SharedViewerState {
             telemetry: Arc::new(Mutex::new(SessionTelemetry::default())),
         }
     }
-}
-
-fn hash_str(s: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
 }
 
 pub fn negotiate_codecs(host_codecs: &[VideoCodec], local_codecs: &[VideoCodec]) -> Vec<VideoCodec> {
@@ -317,7 +313,7 @@ async fn run_client_session(
                 name: server_name.clone(),
                 last_addr: opts.addr.to_string(),
                 mac_addr: None,
-                os: server_os,
+                os: server_os.clone(),
                 trusted_at: Utc::now(),
             });
         }
@@ -353,6 +349,7 @@ async fn run_client_session(
         t.status_text = "已连接".to_string();
         t.server_name = server_name.clone();
         t.server_device_id = server_device_id.clone();
+        t.server_os = server_os.clone();
         t.capture_source = capture_source.clone();
         t.supported_codecs = common_codecs;
         t.codec = start_cfg.codec;
@@ -361,8 +358,8 @@ async fn run_client_session(
     }
     on_wake();
     info!(
-        "Connected to {} ({}) [source={}, codec={:?}]",
-        server_name, server_device_id, capture_source, start_cfg.codec
+        "Connected to {} ({}) [os={}, source={}, codec={:?}]",
+        server_name, server_device_id, server_os, capture_source, start_cfg.codec
     );
 
     write_framed(&mut ctrl_send, &ControlMessage::StartStream(start_cfg.clone())).await?;
@@ -449,12 +446,14 @@ async fn run_client_session(
     });
 
     let clipboard_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cb_notify = Arc::new(tokio::sync::Notify::new());
+    let cb_sync = tokio::task::spawn_blocking(new_system_seeded)
+        .await
+        .ok()
+        .map(|engine| Arc::new(Mutex::new(engine)));
+
     let cb_flag_r = clipboard_enabled.clone();
-    let cb_flag_w = clipboard_enabled.clone();
-    let last_remote_cb = Arc::new(Mutex::new(0u64));
-    let last_local_cb = Arc::new(Mutex::new(0u64));
-    let lrc_r = last_remote_cb.clone();
-    let llc_r = last_local_cb.clone();
+    let cb_sync_r = cb_sync.clone();
     let cb_reader = tokio::spawn(async move {
         while let Ok(ClipboardMessage::Text(text)) =
             read_framed::<ClipboardMessage>(&mut cb_recv).await
@@ -462,46 +461,48 @@ async fn run_client_session(
             if !cb_flag_r.load(std::sync::atomic::Ordering::Relaxed) {
                 continue;
             }
-            let h = hash_str(&text);
-            if *llc_r.lock().unwrap() == h {
-                continue;
-            }
-            *lrc_r.lock().unwrap() = h;
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(text);
+            if let Some(sync) = cb_sync_r.clone() {
+                match tokio::task::spawn_blocking(move || {
+                    sync.lock().unwrap().apply_remote_text(&text)
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => debug!("viewer clipboard apply failed: {e}"),
+                    Err(e) => debug!("viewer clipboard apply task failed: {e}"),
                 }
-            })
-            .await;
+            }
         }
     });
+
+    let cb_flag_w = clipboard_enabled.clone();
+    let cb_sync_w = cb_sync.clone();
+    let cb_notify_w = cb_notify.clone();
     let cb_writer = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(700));
+        let mut tick = tokio::time::interval(recommended_poll_interval());
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = cb_notify_w.notified() => {}
+            }
             if !cb_flag_w.load(std::sync::atomic::Ordering::Relaxed) {
                 continue;
             }
-            let current = tokio::task::spawn_blocking(|| {
-                arboard::Clipboard::new()
+            let Some(sync) = cb_sync_w.clone() else {
+                continue;
+            };
+            let changed =
+                tokio::task::spawn_blocking(move || sync.lock().unwrap().poll_local_change())
+                    .await
                     .ok()
-                    .and_then(|mut c| c.get_text().ok())
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(text) = current {
-                if !text.is_empty() && text.len() <= 256 * 1024 {
-                    let h = hash_str(&text);
-                    if h != *last_local_cb.lock().unwrap() && h != *last_remote_cb.lock().unwrap() {
-                        *last_local_cb.lock().unwrap() = h;
-                        if write_framed(&mut cb_send, &ClipboardMessage::Text(text))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
+                    .flatten();
+            if let Some(text) = changed {
+                if write_framed(&mut cb_send, &ClipboardMessage::Text(text))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
         }
@@ -732,7 +733,21 @@ async fn run_client_session(
                         let _ = ctrl_tx.send(ControlMessage::LockRemoteScreen);
                     }
                     ClientCommand::SetClipboardSync(enabled) => {
-                        clipboard_enabled.store(enabled, std::sync::atomic::Ordering::Relaxed);
+                        let was_enabled = clipboard_enabled
+                            .swap(enabled, std::sync::atomic::Ordering::Relaxed);
+                        if enabled && !was_enabled {
+                            if let Some(sync) = cb_sync.clone() {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    sync.lock().unwrap().resync_baseline();
+                                })
+                                .await;
+                            }
+                        }
+                    }
+                    ClientCommand::SyncClipboardNow => {
+                        if clipboard_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                            cb_notify.notify_one();
+                        }
                     }
                     ClientCommand::SendFile(path) => {
                         let conn_ft = conn.clone();

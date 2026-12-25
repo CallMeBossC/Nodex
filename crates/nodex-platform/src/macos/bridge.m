@@ -303,6 +303,13 @@ void nodex_macos_lock_screen(void) {
     }
 }
 
+int64_t nodex_macos_clipboard_change_count(void) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        return pb ? (int64_t)[pb changeCount] : -1;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ScreenCaptureKit Capturer
 // ---------------------------------------------------------------------------
@@ -1408,9 +1415,28 @@ void nodex_input_scroll(double dx, double dy) {
     }
 }
 
+static int is_macos_modifier_vk(uint16_t vk_code) {
+    switch (vk_code) {
+        case 0x36: // Right Command
+        case 0x37: // Left Command
+        case 0x38: // Left Shift
+        case 0x3A: // Left Option
+        case 0x3B: // Left Control
+        case 0x3C: // Right Shift
+        case 0x3D: // Right Option
+        case 0x3E: // Right Control
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 void nodex_input_key(uint16_t vk_code, int32_t pressed, uint32_t modifiers_mask) {
     CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)vk_code, pressed ? true : false);
     if (!ev) return;
+    if (is_macos_modifier_vk(vk_code)) {
+        CGEventSetType(ev, kCGEventFlagsChanged);
+    }
     CGEventFlags flags = 0;
     if (modifiers_mask & (1 << 0)) flags |= kCGEventFlagMaskShift;
     if (modifiers_mask & (1 << 1)) flags |= kCGEventFlagMaskControl;

@@ -154,7 +154,7 @@ impl GpuRenderer {
 
         let egui_ctx = egui::Context::default();
         load_cjk_fonts(&egui_ctx);
-        let egui_state = egui_winit::State::new(
+        let mut egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
             &*window,
@@ -162,6 +162,7 @@ impl GpuRenderer {
             None,
             None,
         );
+        egui_state.set_clipboard_shortcuts(false);
         let egui_renderer = egui_wgpu::Renderer::new(
             &device,
             surface_format,
@@ -204,6 +205,12 @@ impl GpuRenderer {
         window: &Window,
         event: &winit::event::WindowEvent,
     ) -> bool {
+        if matches!(
+            event,
+            winit::event::WindowEvent::KeyboardInput { .. } | winit::event::WindowEvent::Ime(_)
+        ) {
+            return false;
+        }
         let resp = self.egui_state.on_window_event(window, event);
         resp.consumed
     }

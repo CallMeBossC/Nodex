@@ -1,8 +1,11 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod client;
 mod hud;
 mod keymap;
 mod renderer;
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -12,7 +15,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use nodex_crypto::default_data_dir;
-use nodex_protocol::{AuthSecretKind, InputEvent, MouseButton, StreamConfig, VideoCodec};
+use nodex_protocol::{
+    AuthSecretKind, InputEvent, KeyCode, Modifiers, MouseButton, StreamConfig, VideoCodec,
+};
 use tokio::sync::mpsc;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -23,7 +28,7 @@ use winit::window::{Window, WindowId};
 
 use crate::client::{spawn_client_thread, ClientCommand, SharedViewerState, ViewerConnectOptions};
 use crate::hud::HudAction;
-use crate::keymap::{translate_keycode, translate_modifiers};
+use crate::keymap::{effective_modifiers, translate_keycode};
 use crate::renderer::GpuRenderer;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -103,10 +108,73 @@ struct ViewerApp {
     renderer: Option<GpuRenderer>,
     cmd_tx: Option<mpsc::UnboundedSender<ClientCommand>>,
     modifiers: ModifiersState,
+    pressed_remote_keys: HashSet<KeyCode>,
     pointer_over_hud: bool,
     last_cursor: (f32, f32),
     pending_mouse_move: Option<(f32, f32)>,
     last_mouse_sent: Instant,
+}
+
+fn is_remote_modifier_key(key: KeyCode) -> bool {
+    matches!(
+        key,
+        KeyCode::ShiftLeft
+            | KeyCode::ShiftRight
+            | KeyCode::ControlLeft
+            | KeyCode::ControlRight
+            | KeyCode::AltLeft
+            | KeyCode::AltRight
+            | KeyCode::MetaLeft
+            | KeyCode::MetaRight
+    )
+}
+
+fn release_all_remote_keys(
+    cmd_tx: &Option<mpsc::UnboundedSender<ClientCommand>>,
+    pressed_remote_keys: &mut HashSet<KeyCode>,
+    modifiers: &mut ModifiersState,
+) {
+    if let Some(tx) = cmd_tx {
+        let mut non_mods = Vec::new();
+        let mut mods = Vec::new();
+        for key in pressed_remote_keys.drain() {
+            if is_remote_modifier_key(key) {
+                mods.push(key);
+            } else {
+                non_mods.push(key);
+            }
+        }
+        for key in non_mods {
+            let _ = tx.send(ClientCommand::Input(InputEvent::Key {
+                key,
+                pressed: false,
+                modifiers: Modifiers::default(),
+            }));
+        }
+        for key in mods {
+            let _ = tx.send(ClientCommand::Input(InputEvent::Key {
+                key,
+                pressed: false,
+                modifiers: Modifiers::default(),
+            }));
+        }
+    } else {
+        pressed_remote_keys.clear();
+    }
+    *modifiers = ModifiersState::default();
+}
+
+impl ViewerApp {
+    fn sync_remote_os_now(&mut self) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            if !renderer.hud.swap_cmd_ctrl_manual {
+                let server_os = self.shared.telemetry.lock().unwrap().server_os.clone();
+                if !server_os.is_empty() {
+                    renderer.hud.sync_remote_os(&server_os);
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<UserEvent> for ViewerApp {
@@ -138,6 +206,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
+        self.sync_remote_os_now();
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -168,6 +237,28 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             }
             WindowEvent::ModifiersChanged(m) => {
                 self.modifiers = m.state();
+                window.request_redraw();
+            }
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    release_all_remote_keys(
+                        &self.cmd_tx,
+                        &mut self.pressed_remote_keys,
+                        &mut self.modifiers,
+                    );
+                } else {
+                    if !renderer.hud.swap_cmd_ctrl_manual {
+                        let server_os = self.shared.telemetry.lock().unwrap().server_os.clone();
+                        if !server_os.is_empty() {
+                            renderer.hud.sync_remote_os(&server_os);
+                        }
+                    }
+                    if renderer.hud.clipboard_sync {
+                        if let Some(tx) = &self.cmd_tx {
+                            let _ = tx.send(ClientCommand::SyncClipboardNow);
+                        }
+                    }
+                }
                 window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -244,7 +335,15 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 }
                 window.request_redraw();
             }
-            WindowEvent::KeyboardInput { event: key_ev, .. } => {
+            WindowEvent::KeyboardInput {
+                event: key_ev,
+                is_synthetic,
+                ..
+            } => {
+                if is_synthetic && key_ev.state == ElementState::Pressed {
+                    return;
+                }
+
                 // Emergency disconnect hotkey: Cmd+Shift+Esc or Ctrl+Shift+Esc
                 if key_ev.state == ElementState::Pressed
                     && key_ev.physical_key == PhysicalKey::Code(WKey::Escape)
@@ -259,14 +358,43 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 }
 
                 if !egui_consumed && renderer.hud.input_enabled {
+                    if !renderer.hud.swap_cmd_ctrl_manual
+                        && renderer.hud.last_synced_remote_os.is_empty()
+                    {
+                        let server_os = self.shared.telemetry.lock().unwrap().server_os.clone();
+                        if !server_os.is_empty() {
+                            renderer.hud.sync_remote_os(&server_os);
+                        }
+                    }
                     if let PhysicalKey::Code(code) = key_ev.physical_key {
+                        let pressed = key_ev.state == ElementState::Pressed;
                         let swap = renderer.hud.swap_cmd_ctrl;
                         let key = translate_keycode(code, swap);
-                        let modifiers = translate_modifiers(self.modifiers, swap);
+                        let modifiers = effective_modifiers(
+                            self.modifiers,
+                            key,
+                            pressed,
+                            &self.pressed_remote_keys,
+                            swap,
+                        );
+                        if pressed {
+                            self.pressed_remote_keys.insert(key);
+                        } else {
+                            self.pressed_remote_keys.remove(&key);
+                        }
+                        if pressed
+                            && key == KeyCode::V
+                            && (modifiers.ctrl || modifiers.meta)
+                            && renderer.hud.clipboard_sync
+                        {
+                            if let Some(tx) = &self.cmd_tx {
+                                let _ = tx.send(ClientCommand::SyncClipboardNow);
+                            }
+                        }
                         if let Some(tx) = &self.cmd_tx {
                             let _ = tx.send(ClientCommand::Input(InputEvent::Key {
                                 key,
-                                pressed: key_ev.state == ElementState::Pressed,
+                                pressed,
                                 modifiers,
                             }));
                         }
@@ -296,6 +424,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 }
                 let tel = self.shared.telemetry.lock().unwrap().clone();
                 let mut wants_repaint = false;
+                let mut keymap_toggled = false;
                 if let Ok((actions, over_hud, egui_wants_repaint)) = renderer.render(window, &tel) {
                     self.pointer_over_hud = over_hud;
                     wants_repaint = egui_wants_repaint;
@@ -326,6 +455,9 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                                     let _ = tx.send(ClientCommand::SetClipboardSync(enabled));
                                 }
                             }
+                            HudAction::KeymapToggled => {
+                                keymap_toggled = true;
+                            }
                             HudAction::Disconnect => {
                                 if let Some(tx) = &self.cmd_tx {
                                     if renderer.hud.lock_on_disconnect {
@@ -338,6 +470,13 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                             }
                         }
                     }
+                }
+                if keymap_toggled {
+                    release_all_remote_keys(
+                        &self.cmd_tx,
+                        &mut self.pressed_remote_keys,
+                        &mut self.modifiers,
+                    );
                 }
                 if wants_repaint || self.pending_mouse_move.is_some() {
                     window.request_redraw();
@@ -410,6 +549,7 @@ fn main() -> Result<()> {
         renderer: None,
         cmd_tx: None,
         modifiers: ModifiersState::default(),
+        pressed_remote_keys: HashSet::new(),
         pointer_over_hud: false,
         last_cursor: (0.0, 0.0),
         pending_mouse_move: None,

@@ -18,7 +18,6 @@ serde.workspace = true
 clap.workspace = true
 chrono.workspace = true
 sha2.workspace = true
-arboard.workspace = true
 dirs.workspace = true
 winit.workspace = true
 wgpu.workspace = true

@@ -11,6 +11,7 @@ serde.workspace = true
 nodex-protocol.workspace = true
 chrono.workspace = true
 openh264.workspace = true
+arboard.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys.workspace = true

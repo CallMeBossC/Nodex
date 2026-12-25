@@ -326,6 +326,12 @@ fn launch_remote_session(req: ConnectRequest) -> Result<(), String> {
     if has_secret {
         cmd.arg("--secret-stdin").stdin(Stdio::piped());
     }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child = cmd
         .spawn()

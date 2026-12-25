@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod software_h264;
 pub mod test_source;
 
@@ -190,6 +191,21 @@ pub fn virtual_display_id() -> Option<u32> {
         return macos::virtual_display_id();
     }
     #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+pub fn clipboard_change_count() -> Option<i64> {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::clipboard_change_count();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return windows::clipboard_change_count();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         None
     }
