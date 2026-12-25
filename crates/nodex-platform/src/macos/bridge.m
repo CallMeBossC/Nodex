@@ -529,7 +529,7 @@ static NodeXCaptureHandle *nodex_sc_start_once(
     cfg.height = outH;
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)(fps > 0 ? fps : 60));
-    cfg.queueDepth = 3;
+    cfg.queueDepth = 2;
     cfg.showsCursor = show_cursor ? YES : NO;
 
     NodeXStreamOutput *output = [[NodeXStreamOutput alloc] init];
@@ -810,6 +810,14 @@ static void vt_encoder_output_callback(
     if (out_buf) free(out_buf);
 }
 
+static void set_vt_data_rate_limits(VTCompressionSessionRef session, int32_t bitrate_bps) {
+    if (!session || bitrate_bps <= 0) return;
+    int64_t peakBytesPerSec = ((int64_t)bitrate_bps / 8) * 3 / 2;
+    if (peakBytesPerSec < 500000) peakBytesPerSec = 500000;
+    NSArray *limits = @[ @(peakBytesPerSec), @(1.0) ];
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+}
+
 void *nodex_vt_enc_create(
     uint32_t width,
     uint32_t height,
@@ -884,7 +892,7 @@ void *nodex_vt_enc_create(
         CFRelease(fpsNum);
     }
 
-    int32_t gop = fpsVal * 2;
+    int32_t gop = fpsVal * 5;
     CFNumberRef gopNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &gop);
     if (gopNum) {
         VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);
@@ -897,6 +905,7 @@ void *nodex_vt_enc_create(
         VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AverageBitRate, brNum);
         CFRelease(brNum);
     }
+    set_vt_data_rate_limits(enc->session, br);
 
     if (enc->codec_type == 1) {
         // Use Constrained Baseline + CAVLC for universal compatibility with OpenH264 on Windows/Linux.
@@ -1010,6 +1019,7 @@ int32_t nodex_vt_enc_set_bitrate(void *handle, uint32_t bitrate_bps) {
     if (!brNum) return -1;
     OSStatus st = VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AverageBitRate, brNum);
     CFRelease(brNum);
+    set_vt_data_rate_limits(enc->session, br);
     return (int32_t)st;
 }
 

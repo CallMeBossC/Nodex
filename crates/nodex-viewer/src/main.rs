@@ -7,6 +7,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
@@ -104,6 +105,8 @@ struct ViewerApp {
     modifiers: ModifiersState,
     pointer_over_hud: bool,
     last_cursor: (f32, f32),
+    pending_mouse_move: Option<(f32, f32)>,
+    last_mouse_sent: Instant,
 }
 
 impl ApplicationHandler<UserEvent> for ViewerApp {
@@ -165,6 +168,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
             }
             WindowEvent::ModifiersChanged(m) => {
                 self.modifiers = m.state();
+                window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor = (position.x as f32, position.y as f32);
@@ -172,16 +176,34 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     let (vx, vy, vw, vh) = renderer.video_viewport_rect();
                     let nx = ((position.x as f32 - vx) / vw).clamp(0.0, 1.0);
                     let ny = ((position.y as f32 - vy) / vh).clamp(0.0, 1.0);
-                    if let Some(tx) = &self.cmd_tx {
-                        let _ = tx.send(ClientCommand::Input(InputEvent::MouseMove {
-                            norm_x: nx,
-                            norm_y: ny,
-                        }));
+                    if self.last_mouse_sent.elapsed() >= Duration::from_millis(8) {
+                        if let Some(tx) = &self.cmd_tx {
+                            let _ = tx.send(ClientCommand::Input(InputEvent::MouseMove {
+                                norm_x: nx,
+                                norm_y: ny,
+                            }));
+                        }
+                        self.pending_mouse_move = None;
+                        self.last_mouse_sent = Instant::now();
+                    } else {
+                        self.pending_mouse_move = Some((nx, ny));
                     }
+                }
+                if egui_consumed || self.pointer_over_hud {
+                    window.request_redraw();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if !egui_consumed && !self.pointer_over_hud && renderer.hud.input_enabled {
+                    if let Some((nx, ny)) = self.pending_mouse_move.take() {
+                        if let Some(tx) = &self.cmd_tx {
+                            let _ = tx.send(ClientCommand::Input(InputEvent::MouseMove {
+                                norm_x: nx,
+                                norm_y: ny,
+                            }));
+                        }
+                        self.last_mouse_sent = Instant::now();
+                    }
                     let mb = match button {
                         WMouseButton::Left => Some(MouseButton::Left),
                         WMouseButton::Right => Some(MouseButton::Right),
@@ -199,9 +221,19 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         }
                     }
                 }
+                window.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if !egui_consumed && !self.pointer_over_hud && renderer.hud.input_enabled {
+                    if let Some((nx, ny)) = self.pending_mouse_move.take() {
+                        if let Some(tx) = &self.cmd_tx {
+                            let _ = tx.send(ClientCommand::Input(InputEvent::MouseMove {
+                                norm_x: nx,
+                                norm_y: ny,
+                            }));
+                        }
+                        self.last_mouse_sent = Instant::now();
+                    }
                     let (dx, dy) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (x * 24.0, y * 24.0),
                         MouseScrollDelta::PixelDelta(pos) => (pos.x as f32, pos.y as f32),
@@ -210,6 +242,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         let _ = tx.send(ClientCommand::Input(InputEvent::MouseScroll { dx, dy }));
                     }
                 }
+                window.request_redraw();
             }
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
                 // Emergency disconnect hotkey: Cmd+Shift+Esc or Ctrl+Shift+Esc
@@ -239,6 +272,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         }
                     }
                 }
+                window.request_redraw();
             }
             WindowEvent::DroppedFile(path) => {
                 if let Some(tx) = &self.cmd_tx {
@@ -246,12 +280,25 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if self.last_mouse_sent.elapsed() >= Duration::from_millis(8) {
+                    if let Some((nx, ny)) = self.pending_mouse_move.take() {
+                        if let Some(tx) = &self.cmd_tx {
+                            let _ = tx.send(ClientCommand::Input(InputEvent::MouseMove {
+                                norm_x: nx,
+                                norm_y: ny,
+                            }));
+                        }
+                        self.last_mouse_sent = Instant::now();
+                    }
+                }
                 if let Some(frame) = self.shared.latest_frame.lock().unwrap().take() {
                     renderer.upload_frame(&frame);
                 }
                 let tel = self.shared.telemetry.lock().unwrap().clone();
-                if let Ok((actions, over_hud)) = renderer.render(window, &tel) {
+                let mut wants_repaint = false;
+                if let Ok((actions, over_hud, egui_wants_repaint)) = renderer.render(window, &tel) {
                     self.pointer_over_hud = over_hud;
+                    wants_repaint = egui_wants_repaint;
                     for act in actions {
                         match act {
                             HudAction::UpdateStream(cfg) => {
@@ -292,7 +339,9 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                         }
                     }
                 }
-                window.request_redraw();
+                if wants_repaint || self.pending_mouse_move.is_some() {
+                    window.request_redraw();
+                }
             }
             _ => {}
         }
@@ -363,6 +412,8 @@ fn main() -> Result<()> {
         modifiers: ModifiersState::default(),
         pointer_over_hud: false,
         last_cursor: (0.0, 0.0),
+        pending_mouse_move: None,
+        last_mouse_sent: Instant::now() - Duration::from_secs(1),
     };
     event_loop.run_app(&mut app)?;
     Ok(())

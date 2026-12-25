@@ -261,6 +261,7 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
         client_name, client_device_id, already_trusted, is_loopback_peer
     );
 
+    let _ = ctrl_send.set_priority(10);
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = ctrl_rx.recv().await {
@@ -304,11 +305,13 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
                     });
                 }
                 StreamKind::Clipboard => {
+                    let _ = send.set_priority(-5);
                     tokio::spawn(async move {
                         handle_clipboard_stream(send, recv).await;
                     });
                 }
                 StreamKind::FileTransfer => {
+                    let _ = send.set_priority(-5);
                     let st = state_streams.clone();
                     tokio::spawn(async move {
                         if let Err(e) = handle_file_transfer_stream(send, recv, st).await {
@@ -317,6 +320,7 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
                     });
                 }
                 StreamKind::Ping => {
+                    let _ = send.set_priority(10);
                     tokio::spawn(async move {
                         handle_ping_stream(send, recv).await;
                     });
@@ -581,6 +585,10 @@ fn run_video_pipeline(
     let mut capture_started_at = Instant::now();
     let mut got_non_black = false;
     let mut headless_fallback_tried = false;
+    let mut effective_bitrate = current_cfg.bitrate_kbps;
+    let mut last_lost_packets = conn.stats().path.lost_packets;
+    let mut clean_windows: u32 = 0;
+    let mut last_abr_adjust = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
         // Hot-reconfigure if client changed quality/codec/display settings.
@@ -619,6 +627,11 @@ fn run_video_pipeline(
                     }
                 } else if next_cfg.bitrate_kbps != current_cfg.bitrate_kbps {
                     let _ = encoder.set_bitrate(next_cfg.bitrate_kbps);
+                }
+                if next_cfg.bitrate_kbps != current_cfg.bitrate_kbps || need_new_encoder {
+                    effective_bitrate = next_cfg.bitrate_kbps;
+                    clean_windows = 0;
+                    last_abr_adjust = Instant::now();
                 }
                 current_cfg = next_cfg;
                 unchanged_streak = 0;
@@ -666,7 +679,6 @@ fn run_video_pipeline(
                 if !is_black_frame(&f.bgra) {
                     got_non_black = true;
                 }
-                last_frame = Some(f.clone());
                 if active_source_name == "screen"
                     && !got_non_black
                     && !headless_fallback_tried
@@ -806,7 +818,11 @@ fn run_video_pipeline(
         }
 
         let enc_start = Instant::now();
-        let pkt = match encoder.encode(&frame, kf) {
+        let enc_res = encoder.encode(&frame, kf);
+        if !from_cache {
+            last_frame = Some(frame);
+        }
+        let pkt = match enc_res {
             Ok(Some(p)) => p,
             Ok(None) => continue,
             Err(e) => {
@@ -816,6 +832,11 @@ fn run_video_pipeline(
         };
         last_encode_us = enc_start.elapsed().as_micros() as u32;
         last_sent_at = Instant::now();
+
+        let (fw, fh) = last_frame
+            .as_ref()
+            .map(|f| (f.width, f.height))
+            .unwrap_or((current_cfg.max_width, current_cfg.max_height));
 
         if let Err(e) = send_video_frame(
             &conn,
@@ -840,12 +861,49 @@ fn run_video_pipeline(
                 encode_us: last_encode_us,
                 capture_fps: frames_in_window as f32 / elapsed,
                 active_codec: current_cfg.codec,
-                width: frame.width,
-                height: frame.height,
+                width: fw,
+                height: fh,
                 capture_source: active_source_name.clone(),
             });
             telemetry_window_start = Instant::now();
             frames_in_window = 0;
+
+            // Lightweight adaptive bitrate: prevent Wi-Fi bufferbloat spikes under congestion.
+            let path_stats = conn.stats().path;
+            let rtt_ms = conn.rtt().as_secs_f32() * 1000.0;
+            let delta_lost = path_stats.lost_packets.saturating_sub(last_lost_packets);
+            last_lost_packets = path_stats.lost_packets;
+
+            if (rtt_ms > 45.0 || delta_lost >= 3)
+                && last_abr_adjust.elapsed() >= Duration::from_secs(3)
+            {
+                let next_br = ((effective_bitrate as f32 * 0.8) as u32).max(3_000);
+                if next_br != effective_bitrate {
+                    effective_bitrate = next_br;
+                    let _ = encoder.set_bitrate(effective_bitrate);
+                    debug!("ABR step down -> {effective_bitrate} kbps (rtt={rtt_ms:.1}ms, lost={delta_lost})");
+                }
+                clean_windows = 0;
+                last_abr_adjust = Instant::now();
+            } else if rtt_ms < 25.0 && delta_lost == 0 {
+                clean_windows = clean_windows.saturating_add(1);
+                if clean_windows >= 4
+                    && effective_bitrate < current_cfg.bitrate_kbps
+                    && last_abr_adjust.elapsed() >= Duration::from_secs(3)
+                {
+                    let next_br = ((effective_bitrate as f32 * 1.1) as u32)
+                        .min(current_cfg.bitrate_kbps);
+                    if next_br != effective_bitrate {
+                        effective_bitrate = next_br;
+                        let _ = encoder.set_bitrate(effective_bitrate);
+                        debug!("ABR step up -> {effective_bitrate} kbps (rtt={rtt_ms:.1}ms)");
+                    }
+                    clean_windows = 0;
+                    last_abr_adjust = Instant::now();
+                }
+            } else {
+                clean_windows = 0;
+            }
         }
     }
 }

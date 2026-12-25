@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "nodex-crypto"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3407,7 +3407,7 @@ dependencies = [
 
 [[package]]
 name = "nodex-desktop"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3434,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "nodex-discovery"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "nodex-host"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "nodex-platform"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -3489,7 +3489,7 @@ dependencies = [
 
 [[package]]
 name = "nodex-protocol"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "bincode",
  "bytes",
@@ -3499,7 +3499,7 @@ dependencies = [
 
 [[package]]
 name = "nodex-transport"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3516,7 +3516,7 @@ dependencies = [
 
 [[package]]
 name = "nodex-viewer"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arboard",

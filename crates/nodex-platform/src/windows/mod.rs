@@ -8,8 +8,8 @@ use nodex_protocol::{DisplayDescriptor, InputEvent, KeyCode, MouseButton};
 use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HGDIOBJ, HMONITOR,
+    GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HDC, HGDIOBJ, HMONITOR,
     MONITORINFOEXW, SRCCOPY,
 };
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
@@ -190,8 +190,7 @@ impl WinScreenCapturer {
         }
         unsafe {
             SelectObject(mem_dc, bitmap as HGDIOBJ);
-            SetStretchBltMode(mem_dc, HALFTONE);
-            SetBrushOrgEx(mem_dc, 0, 0, std::ptr::null_mut());
+            SetStretchBltMode(mem_dc, COLORONCOLOR);
         };
 
         let now = Instant::now();

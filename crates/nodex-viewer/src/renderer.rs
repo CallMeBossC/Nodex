@@ -56,13 +56,22 @@ impl GpuRenderer {
             .find(|f| !f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
+        let present_mode = if caps
+            .present_modes
+            .contains(&wgpu::PresentMode::Mailbox)
+        {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
+
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 1,
@@ -292,18 +301,18 @@ impl GpuRenderer {
         &mut self,
         window: &Window,
         telemetry: &SessionTelemetry,
-    ) -> anyhow::Result<(Vec<HudAction>, bool)> {
+    ) -> anyhow::Result<(Vec<HudAction>, bool, bool)> {
         let surface_tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                return Ok((Vec::new(), false));
+                return Ok((Vec::new(), false, false));
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
             | wgpu::CurrentSurfaceTexture::Validation => {
-                return Ok((Vec::new(), false));
+                return Ok((Vec::new(), false, false));
             }
         };
 
@@ -419,6 +428,11 @@ impl GpuRenderer {
             self.egui_renderer.free_texture(id);
         }
 
-        Ok((actions, pointer_over_hud))
+        let wants_repaint = full_output
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay <= std::time::Duration::from_millis(50));
+
+        Ok((actions, pointer_over_hud, wants_repaint))
     }
 }

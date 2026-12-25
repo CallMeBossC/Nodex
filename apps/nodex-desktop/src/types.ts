@@ -80,7 +80,6 @@ export interface ViewerPreferences {
 export interface UpdaterSettings {
   current_version: string;
   repo: string;
-  has_token: boolean;
 }
 
 export interface UpdateCheckResult {
@@ -95,7 +94,6 @@ export interface UpdateCheckResult {
   asset_name: string | null;
   asset_size: number | null;
   asset_download_url: string | null;
-  asset_api_url: string | null;
   asset_digest: string | null;
 }
 

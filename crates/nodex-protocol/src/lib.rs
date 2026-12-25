@@ -7,7 +7,7 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub const ALPN_PROTOCOL: &[u8] = b"nodex/1";
 pub const DEFAULT_PORT: u16 = 45880;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 16 * 1024 * 1024;
-pub const DEFAULT_MAX_DATAGRAM_BYTES: usize = 1200;
+pub const DEFAULT_MAX_DATAGRAM_BYTES: usize = 1380;
 pub const DEFAULT_FEC_GROUP_SIZE: u8 = 8;
 
 pub use fec::{decode_missing_shard, generate_parity_shard};

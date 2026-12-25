@@ -51,7 +51,7 @@ fn build_encoder(fps: u32, bitrate_kbps: u32) -> Result<Encoder> {
         .num_threads(threads)
         .adaptive_quantization(false)
         .background_detection(false)
-        .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 2))
+        .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 5))
         .skip_frames(false)
         .debug(false);
     Encoder::with_api_config(OpenH264API::from_source(), cfg)

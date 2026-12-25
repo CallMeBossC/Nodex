@@ -131,7 +131,6 @@ export default function App() {
         req: {
           asset_name: updateCheck.asset_name,
           asset_download_url: updateCheck.asset_download_url,
-          asset_api_url: updateCheck.asset_api_url,
           asset_size: updateCheck.asset_size,
           asset_digest: updateCheck.asset_digest,
         },
@@ -142,20 +141,6 @@ export default function App() {
       showToast(`更新失败: ${msg}`);
     }
   }, [updateCheck, showToast]);
-
-  const handleSaveUpdaterToken = useCallback(
-    async (token: string | null) => {
-      try {
-        const next = await invoke<UpdaterSettings>("set_updater_token", { token });
-        setUpdaterSettings(next);
-        setUpdateError(null);
-        showToast(token ? "已保存 GitHub Token" : "已清除 GitHub Token");
-      } catch (e) {
-        showToast(`保存失败: ${String(e)}`);
-      }
-    },
-    [showToast]
-  );
 
   useEffect(() => {
     invoke<UpdaterSettings>("get_updater_settings")
@@ -554,7 +539,6 @@ export default function App() {
               updateProgress={updateProgress}
               onCheckUpdate={() => handleCheckUpdate(false)}
               onDownloadAndInstall={handleDownloadAndInstall}
-              onSaveUpdaterToken={handleSaveUpdaterToken}
               onOpenReleaseUrl={async (url) => {
                 try {
                   await invoke("open_release_url", { url });

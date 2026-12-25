@@ -30,7 +30,6 @@ interface SettingsPanelProps {
   updateProgress: UpdateProgressEvent | null;
   onCheckUpdate: () => void;
   onDownloadAndInstall: () => void;
-  onSaveUpdaterToken: (token: string | null) => void;
   onOpenReleaseUrl: (url: string) => void;
 }
 
@@ -78,11 +77,9 @@ export function SettingsPanel({
   updateProgress,
   onCheckUpdate,
   onDownloadAndInstall,
-  onSaveUpdaterToken,
   onOpenReleaseUrl,
 }: SettingsPanelProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [tokenInput, setTokenInput] = useState("");
   const isUpdating =
     updateProgress?.stage === "downloading" ||
     updateProgress?.stage === "verifying" ||
@@ -328,54 +325,6 @@ export function SettingsPanel({
             </div>
           </div>
         )}
-
-        <div className={`border-t pt-4 ${isLight ? "border-slate-100" : "border-slate-800"}`}>
-          <div className="flex items-center justify-between gap-2">
-            <p className={`text-xs font-medium ${textMain}`}>
-              私有仓库访问 Token（可选）
-            </p>
-            {updaterSettings?.has_token && (
-              <span
-                className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                  isLight
-                    ? "bg-emerald-50 text-emerald-700"
-                    : "bg-emerald-500/15 text-emerald-300"
-                }`}
-              >
-                已配置
-              </span>
-            )}
-          </div>
-          <p className={`mt-0.5 text-[11px] leading-relaxed ${textSub}`}>
-            公开仓库无需填写；私有仓库请填写只读 GitHub Token（repo 或 Contents: Read），仅保存在本机。
-          </p>
-          <div className="mt-2.5 flex gap-2">
-            <input
-              type="password"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder={
-                updaterSettings?.has_token
-                  ? "已配置（输入新 Token 替换，留空保存可清除）"
-                  : "ghp_... / github_pat_..."
-              }
-              className={`flex-1 rounded-xl border px-3.5 py-2 font-mono text-xs outline-none transition ${
-                isLight
-                  ? "border-slate-300 bg-slate-50/70 text-slate-900 focus:border-blue-500 focus:bg-white"
-                  : "border-slate-700 bg-slate-900 text-slate-100 focus:border-blue-400"
-              }`}
-            />
-            <button
-              onClick={() => {
-                onSaveUpdaterToken(tokenInput.trim() || null);
-                setTokenInput("");
-              }}
-              className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 transition cursor-pointer"
-            >
-              保存
-            </button>
-          </div>
-        </div>
       </div>
 
       {/* Collapsible Advanced & Debug Card */}

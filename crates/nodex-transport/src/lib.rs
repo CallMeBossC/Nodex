@@ -51,9 +51,13 @@ pub fn send_video_frame(
         DEFAULT_FEC_GROUP_SIZE,
     );
     let count = packets.len();
-    for pkt in packets {
+    let pace_burst = count > 24;
+    for (idx, pkt) in packets.into_iter().enumerate() {
         conn.send_datagram(pkt)
             .map_err(|e| anyhow!("send video datagram failed: {e}"))?;
+        if pace_burst && (idx + 1) % 16 == 0 && idx + 1 < count {
+            std::thread::sleep(std::time::Duration::from_micros(150));
+        }
     }
     Ok(count)
 }
@@ -63,6 +67,12 @@ pub async fn open_typed_bi_stream(
     kind: StreamKind,
 ) -> Result<(SendStream, RecvStream)> {
     let (mut send, recv) = conn.open_bi().await.context("open QUIC bi stream")?;
+    let priority = match kind {
+        StreamKind::Control | StreamKind::Input | StreamKind::Ping => 10,
+        StreamKind::Terminal => 5,
+        StreamKind::Clipboard | StreamKind::FileTransfer => -5,
+    };
+    let _ = send.set_priority(priority);
     write_stream_kind(&mut send, kind).await?;
     Ok((send, recv))
 }

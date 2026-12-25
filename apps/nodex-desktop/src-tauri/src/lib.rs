@@ -698,22 +698,13 @@ fn close_remote_terminal(state: State<'_, AppState>, session_id: u64) {
 }
 
 #[tauri::command]
-fn get_updater_settings(state: State<'_, AppState>) -> updater::UpdaterSettings {
-    updater::get_settings(&state.data_dir)
+fn get_updater_settings() -> updater::UpdaterSettings {
+    updater::get_settings()
 }
 
 #[tauri::command]
-fn set_updater_token(
-    state: State<'_, AppState>,
-    token: Option<String>,
-) -> Result<updater::UpdaterSettings, String> {
-    updater::set_token(&state.data_dir, token)
-}
-
-#[tauri::command]
-async fn check_for_update(state: State<'_, AppState>) -> Result<updater::UpdateCheckResult, String> {
-    let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || updater::check_for_update_blocking(&data_dir))
+async fn check_for_update() -> Result<updater::UpdateCheckResult, String> {
+    tokio::task::spawn_blocking(updater::check_for_update_blocking)
         .await
         .map_err(|e| format!("检查更新任务异常：{e}"))?
 }
@@ -813,7 +804,6 @@ pub fn run() {
             resize_remote_terminal,
             close_remote_terminal,
             get_updater_settings,
-            set_updater_token,
             check_for_update,
             download_and_install_update,
             open_release_url,

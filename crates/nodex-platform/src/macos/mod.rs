@@ -233,7 +233,7 @@ impl MacScreenCapturer {
         fps: u32,
         show_cursor: bool,
     ) -> Result<Self> {
-        let (tx, rx) = mpsc::sync_channel(2);
+        let (tx, rx) = mpsc::sync_channel(1);
         let ctx = Box::new(CaptureCallbackCtx { tx });
         let ctx_ptr = ctx.as_ref() as *const CaptureCallbackCtx as *mut c_void;
         let mut err_buf = [0u8; 512];

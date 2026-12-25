@@ -1,7 +1,9 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -13,16 +15,10 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct UpdaterConfig {
-    github_token: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdaterSettings {
     pub current_version: String,
     pub repo: String,
-    pub has_token: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,7 +34,6 @@ pub struct UpdateCheckResult {
     pub asset_name: Option<String>,
     pub asset_size: Option<u64>,
     pub asset_download_url: Option<String>,
-    pub asset_api_url: Option<String>,
     pub asset_digest: Option<String>,
 }
 
@@ -46,7 +41,6 @@ pub struct UpdateCheckResult {
 pub struct UpdateDownloadRequest {
     pub asset_name: String,
     pub asset_download_url: Option<String>,
-    pub asset_api_url: Option<String>,
     pub asset_size: Option<u64>,
     pub asset_digest: Option<String>,
 }
@@ -66,7 +60,6 @@ pub(crate) struct GhAsset {
     pub name: String,
     pub size: u64,
     pub browser_download_url: String,
-    pub url: String,
     #[serde(default)]
     pub digest: Option<String>,
 }
@@ -85,56 +78,11 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
-fn config_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("updater.json")
-}
-
-fn load_config(data_dir: &Path) -> UpdaterConfig {
-    let path = config_path(data_dir);
-    let Ok(text) = fs::read_to_string(&path) else {
-        return UpdaterConfig::default();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
-}
-
-fn save_config(data_dir: &Path, cfg: &UpdaterConfig) -> Result<(), String> {
-    fs::create_dir_all(data_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    let path = config_path(data_dir);
-    let tmp = path.with_extension("json.tmp");
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
-    fs::write(&tmp, json).map_err(|e| format!("写入更新配置失败: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &path).map_err(|e| format!("保存更新配置失败: {e}"))?;
-    Ok(())
-}
-
-pub fn get_settings(data_dir: &Path) -> UpdaterSettings {
-    let cfg = load_config(data_dir);
-    let has_token = cfg
-        .github_token
-        .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+pub fn get_settings() -> UpdaterSettings {
     UpdaterSettings {
         current_version: CURRENT_VERSION.to_string(),
         repo: GITHUB_REPO.to_string(),
-        has_token,
     }
-}
-
-pub fn set_token(data_dir: &Path, token: Option<String>) -> Result<UpdaterSettings, String> {
-    let cleaned = token
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let cfg = UpdaterConfig {
-        github_token: cleaned,
-    };
-    save_config(data_dir, &cfg)?;
-    Ok(get_settings(data_dir))
 }
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -249,40 +197,22 @@ fn build_agent(timeout_secs: u64) -> ureq::Agent {
     cfg.into()
 }
 
-pub fn check_for_update_blocking(data_dir: &Path) -> Result<UpdateCheckResult, String> {
-    let cfg = load_config(data_dir);
-    let token = cfg
-        .github_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
+pub fn check_for_update_blocking() -> Result<UpdateCheckResult, String> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let agent = build_agent(20);
-    let mut req = agent
+    let mut resp = agent
         .get(&url)
         .header("User-Agent", &format!("NodeX/{CURRENT_VERSION}"))
         .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(tok) = token {
-        req = req.header("Authorization", &format!("Bearer {tok}"));
-    }
-
-    let mut resp = req
+        .header("X-GitHub-Api-Version", "2022-11-28")
         .call()
         .map_err(|e| format!("无法连接 GitHub Releases API：{e}"))?;
     let status = resp.status().as_u16();
     if status == 404 {
-        return Err(if token.is_some() {
-            "未找到 Release 或当前 Token 无权访问该私有仓库（请确认已勾选 repo / Contents: Read 权限）".to_string()
-        } else {
-            "无法读取最新版本（若仓库为私有，请在下方填写只读 GitHub Token；或将仓库改为公开）".to_string()
-        });
+        return Err("未找到已发布的 Release（HTTP 404）".to_string());
     }
-    if status == 401 || status == 403 {
-        return Err(format!(
-            "GitHub API 拒绝访问 (HTTP {status})，请检查 Token 是否有效或是否触发频率限制"
-        ));
+    if status == 403 {
+        return Err("GitHub API 触发访问限制 (HTTP 403)，请稍后再试".to_string());
     }
     if !(200..300).contains(&status) {
         return Err(format!("检查更新失败 (HTTP {status})"));
@@ -313,7 +243,6 @@ pub fn check_for_update_blocking(data_dir: &Path) -> Result<UpdateCheckResult, S
         asset_name: asset.map(|a| a.name.clone()),
         asset_size: asset.map(|a| a.size),
         asset_download_url: asset.map(|a| a.browser_download_url.clone()),
-        asset_api_url: asset.map(|a| a.url.clone()),
         asset_digest: asset.and_then(|a| a.digest.clone()),
     })
 }
@@ -327,25 +256,18 @@ pub fn download_and_install_blocking(
     data_dir: PathBuf,
     req: UpdateDownloadRequest,
 ) -> Result<String, String> {
-    let cfg = load_config(&data_dir);
-    let token = cfg
-        .github_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
     let safe_name = sanitize_asset_name(&req.asset_name);
     let updates_dir = data_dir.join("updates");
     fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
     let part_path = updates_dir.join(format!("{safe_name}.part"));
     let final_path = updates_dir.join(&safe_name);
 
-    let (download_url, use_api_asset) = match (token, req.asset_api_url.as_deref(), req.asset_download_url.as_deref()) {
-        (Some(_), Some(api_url), _) if !api_url.trim().is_empty() => (api_url.trim(), true),
-        (_, _, Some(browser_url)) if !browser_url.trim().is_empty() => (browser_url.trim(), false),
-        (_, Some(api_url), _) if !api_url.trim().is_empty() => (api_url.trim(), true),
-        _ => return Err("未找到可用的安装包下载地址".to_string()),
-    };
+    let download_url = req
+        .asset_download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "未找到可用的安装包下载地址".to_string())?;
 
     emit_progress(
         &app,
@@ -360,19 +282,9 @@ pub fn download_and_install_blocking(
     );
 
     let agent = build_agent(600);
-    let mut http_req = agent
+    let resp = agent
         .get(download_url)
-        .header("User-Agent", &format!("NodeX/{CURRENT_VERSION}"));
-    if use_api_asset {
-        http_req = http_req
-            .header("Accept", "application/octet-stream")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = token {
-            http_req = http_req.header("Authorization", &format!("Bearer {tok}"));
-        }
-    }
-
-    let resp = http_req
+        .header("User-Agent", &format!("NodeX/{CURRENT_VERSION}"))
         .call()
         .map_err(|e| format!("下载安装包失败：{e}"))?;
     let status = resp.status().as_u16();
@@ -709,7 +621,6 @@ mod tests {
             name: name.to_string(),
             size: 1024,
             browser_download_url: format!("https://github.com/o/r/releases/download/v0.1.1/{name}"),
-            url: format!("https://api.github.com/repos/o/r/releases/assets/1"),
             digest: None,
         }
     }
