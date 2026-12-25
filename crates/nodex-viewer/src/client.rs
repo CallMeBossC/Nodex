@@ -435,7 +435,12 @@ async fn run_client_session(
             {
                 let now_us = start_instant.elapsed().as_micros() as u64;
                 let rtt_ms = (now_us.saturating_sub(echo)) as f32 / 1000.0;
-                shared_ping.telemetry.lock().unwrap().rtt_ms = rtt_ms;
+                let mut t = shared_ping.telemetry.lock().unwrap();
+                t.rtt_ms = if t.rtt_ms <= 0.01 {
+                    rtt_ms
+                } else {
+                    t.rtt_ms * 0.7 + rtt_ms * 0.3
+                };
             } else {
                 break;
             }
@@ -511,19 +516,124 @@ async fn run_client_session(
     let vc_flag = video_closed.clone();
     let video_task = tokio::spawn(async move {
         let mut reassembler = FrameReassembler::default();
-        let mut decoder: Option<Box<dyn VideoDecoder>> = match create_decoder(initial_codec) {
-            Ok(d) => Some(d),
-            Err(e) => {
-                warn!("create_decoder({:?}) failed: {e}", initial_codec);
-                shared_video.telemetry.lock().unwrap().error =
-                    Some(format!("解码器初始化失败 ({:?}): {e}", initial_codec));
-                wake_video();
-                None
-            }
-        };
-        let mut active_codec = initial_codec;
+        let (dec_tx, dec_rx) =
+            std::sync::mpsc::sync_channel::<nodex_protocol::ReassembledFrame>(6);
+        let shared_dec = shared_video.clone();
+        let ctrl_dec = ctrl_video.clone();
+        let wake_dec = wake_video.clone();
+        let fec_recovered_shared = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let dropped_frames_shared = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let fec_dec = fec_recovered_shared.clone();
+        let drop_dec = dropped_frames_shared.clone();
+
+        let dec_thread = std::thread::Builder::new()
+            .name("nodex-viewer-dec".into())
+            .spawn(move || {
+                let mut decoder: Option<Box<dyn VideoDecoder>> = match create_decoder(initial_codec)
+                {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        warn!("create_decoder({:?}) failed: {e}", initial_codec);
+                        shared_dec.telemetry.lock().unwrap().error =
+                            Some(format!("解码器初始化失败 ({:?}): {e}", initial_codec));
+                        wake_dec();
+                        None
+                    }
+                };
+                let mut active_codec = initial_codec;
+                let mut last_kf_req = Instant::now() - Duration::from_secs(1);
+                let mut recent_frames = std::collections::VecDeque::<Instant>::new();
+                let mut last_fps_update = Instant::now();
+
+                loop {
+                    let frame_opt = match dec_rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(f) => Some(f),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+
+                    if let Some(frame) = frame_opt {
+                        if frame.codec != active_codec || decoder.is_none() {
+                            decoder = match create_decoder(frame.codec) {
+                                Ok(d) => {
+                                    shared_dec.telemetry.lock().unwrap().error = None;
+                                    Some(d)
+                                }
+                                Err(e) => {
+                                    warn!("create_decoder({:?}) failed: {e}", frame.codec);
+                                    shared_dec.telemetry.lock().unwrap().error =
+                                        Some(format!("解码器初始化失败 ({:?}): {e}", frame.codec));
+                                    wake_dec();
+                                    None
+                                }
+                            };
+                            active_codec = frame.codec;
+                        }
+                        if let Some(dec) = decoder.as_mut() {
+                            let t0 = Instant::now();
+                            match dec.decode(&frame.data, frame.pts_us) {
+                                Ok(Some(decoded)) => {
+                                    let last_decode_ms = t0.elapsed().as_micros() as f32 / 1000.0;
+                                    let now = Instant::now();
+                                    recent_frames.push_back(now);
+                                    let w = decoded.width;
+                                    let h = decoded.height;
+                                    *shared_dec.latest_frame.lock().unwrap() = Some(decoded);
+                                    {
+                                        let mut t = shared_dec.telemetry.lock().unwrap();
+                                        t.width = w;
+                                        t.height = h;
+                                        t.decode_ms = last_decode_ms;
+                                        t.fec_recovered =
+                                            fec_dec.load(std::sync::atomic::Ordering::Relaxed);
+                                        t.dropped_frames =
+                                            drop_dec.load(std::sync::atomic::Ordering::Relaxed);
+                                        t.error = None;
+                                        t.status_text = "已连接".to_string();
+                                    }
+                                    wake_dec();
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    debug!("decode error: {e}");
+                                    if last_kf_req.elapsed() > Duration::from_millis(250) {
+                                        last_kf_req = Instant::now();
+                                        let _ = ctrl_dec.send(ControlMessage::RequestKeyFrame {
+                                            reason: "decode_error".into(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if last_fps_update.elapsed() >= Duration::from_millis(500) {
+                        let now = Instant::now();
+                        while let Some(&ts) = recent_frames.front() {
+                            if now.duration_since(ts) > Duration::from_secs(1) {
+                                recent_frames.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        let rolling = recent_frames.len() as f32;
+                        let mut t = shared_dec.telemetry.lock().unwrap();
+                        t.rx_fps = if rolling == 0.0 {
+                            0.0
+                        } else if t.rx_fps <= 0.01 {
+                            rolling
+                        } else {
+                            t.rx_fps * 0.6 + rolling * 0.4
+                        };
+                        last_fps_update = now;
+                        drop(t);
+                        wake_dec();
+                    }
+                }
+            })
+            .expect("spawn viewer decode thread");
+
         let mut stats_start = Instant::now();
-        let mut frames_rx = 0u32;
         let mut bytes_rx = 0usize;
         let mut last_kf_req = Instant::now() - Duration::from_secs(1);
 
@@ -536,55 +646,24 @@ async fn run_client_session(
 
             match reassembler.push_datagram(&dgram) {
                 Ok(Some(frame)) => {
-                    if frame.codec != active_codec || decoder.is_none() {
-                        decoder = match create_decoder(frame.codec) {
-                            Ok(d) => {
-                                shared_video.telemetry.lock().unwrap().error = None;
-                                Some(d)
-                            }
-                            Err(e) => {
-                                warn!("create_decoder({:?}) failed: {e}", frame.codec);
-                                shared_video.telemetry.lock().unwrap().error =
-                                    Some(format!("解码器初始化失败 ({:?}): {e}", frame.codec));
-                                wake_video();
-                                None
-                            }
-                        };
-                        active_codec = frame.codec;
-                    }
-                    if let Some(dec) = decoder.as_mut() {
-                        let t0 = Instant::now();
-                        match dec.decode(&frame.data, frame.pts_us) {
-                            Ok(Some(decoded)) => {
-                                let last_decode_ms = t0.elapsed().as_micros() as f32 / 1000.0;
-                                frames_rx += 1;
-                                let w = decoded.width;
-                                let h = decoded.height;
-                                *shared_video.latest_frame.lock().unwrap() = Some(decoded);
-                                {
-                                    let mut t = shared_video.telemetry.lock().unwrap();
-                                    t.width = w;
-                                    t.height = h;
-                                    t.decode_ms = last_decode_ms;
-                                    t.fec_recovered = reassembler.total_fec_recovered;
-                                    t.dropped_frames = reassembler.total_dropped_frames;
-                                    t.error = None;
-                                    t.status_text = "已连接".to_string();
-                                }
-                                wake_video();
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                debug!("decode error: {e}");
-                                if last_kf_req.elapsed() > Duration::from_millis(250) {
-                                    last_kf_req = Instant::now();
-                                    let _ = ctrl_video.send(ControlMessage::RequestKeyFrame {
-                                        reason: "decode_error".into(),
-                                    });
-                                }
-                            }
+                    fec_recovered_shared.store(
+                        reassembler.total_fec_recovered,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    if let Err(std::sync::mpsc::TrySendError::Full(_)) = dec_tx.try_send(frame) {
+                        reassembler.total_dropped_frames =
+                            reassembler.total_dropped_frames.saturating_add(1);
+                        if last_kf_req.elapsed() > Duration::from_millis(250) {
+                            last_kf_req = Instant::now();
+                            let _ = ctrl_video.send(ControlMessage::RequestKeyFrame {
+                                reason: "decode_backpressure".into(),
+                            });
                         }
                     }
+                    dropped_frames_shared.store(
+                        reassembler.total_dropped_frames,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
                 Ok(None) => {}
                 Err(e) => debug!("bad video datagram: {e}"),
@@ -602,17 +681,17 @@ async fn run_client_session(
             if stats_start.elapsed() >= Duration::from_millis(500) {
                 let elapsed = stats_start.elapsed().as_secs_f32().max(0.001);
                 let mut t = shared_video.telemetry.lock().unwrap();
-                t.rx_fps = frames_rx as f32 / elapsed;
                 t.bitrate_mbps = (bytes_rx as f32 * 8.0) / (elapsed * 1_000_000.0);
                 t.fec_recovered = reassembler.total_fec_recovered;
                 t.dropped_frames = reassembler.total_dropped_frames;
                 stats_start = Instant::now();
-                frames_rx = 0;
                 bytes_rx = 0;
                 drop(t);
                 wake_video();
             }
         }
+        drop(dec_tx);
+        let _ = dec_thread.join();
         vc_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 

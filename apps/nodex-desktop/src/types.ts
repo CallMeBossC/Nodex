@@ -76,3 +76,34 @@ export interface ViewerPreferences {
   chroma444: boolean;
   theme: "light" | "dark";
 }
+
+export interface UpdaterSettings {
+  current_version: string;
+  repo: string;
+  has_token: boolean;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  tag_name: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  published_at: string;
+  release_url: string;
+  asset_name: string | null;
+  asset_size: number | null;
+  asset_download_url: string | null;
+  asset_api_url: string | null;
+  asset_digest: string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage: "downloading" | "verifying" | "installing" | "done" | "error";
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
+  saved_path: string | null;
+}

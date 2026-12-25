@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist-installers"
 BIN_DIR="$ROOT_DIR/apps/nodex-desktop/src-tauri/binaries"
 TRIPLE="aarch64-apple-darwin"
-VERSION="0.1.0"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
 
 mkdir -p "$DIST_DIR" "$BIN_DIR"
 

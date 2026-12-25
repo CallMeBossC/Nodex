@@ -12,8 +12,8 @@ use nodex_crypto::{Spake2Session, TrustedPeer};
 use nodex_platform::test_source::{VirtualInputInjector, VirtualTestSource, VIRTUAL_DISPLAY_ID};
 use nodex_platform::{
     create_encoder, create_input_injector, create_screen_capturer, ensure_virtual_display,
-    list_displays, lock_screen, supported_codecs, wake_display, CapturedFrame, DisplayRect,
-    InputInjector, ScreenCapturer,
+    has_physical_display, list_displays, lock_screen, supported_codecs, wake_display,
+    CapturedFrame, DisplayRect, InputInjector, ScreenCapturer,
 };
 use nodex_protocol::{
     AuthChallengeMode, AuthMessage, AuthSecretKind, ClipboardMessage, ControlMessage,
@@ -672,38 +672,42 @@ fn run_video_pipeline(
                     && !headless_fallback_tried
                     && capture_started_at.elapsed() >= Duration::from_secs(2)
                 {
-                    headless_fallback_tried = true;
-                    match ensure_virtual_display(1920, 1080, 60) {
-                        Ok(vd_id) => {
-                            info!(
-                                "Detected black/headless screen after 2s; switched to virtual display {vd_id}"
-                            );
-                            current_cfg.display_id = vd_id;
-                            match build_capturer(&current_cfg, &mut live_displays) {
-                                Ok((cap, src_name)) => {
-                                    capturer = Some(cap);
-                                    active_source_name = src_name;
-                                    capture_ready.store(true, Ordering::Relaxed);
-                                    last_reported_err = None;
-                                    last_frame = None;
-                                    capture_started_at = Instant::now();
-                                    force_keyframe.store(true, Ordering::Relaxed);
+                    if has_physical_display() {
+                        wake_display();
+                    } else {
+                        headless_fallback_tried = true;
+                        match ensure_virtual_display(1920, 1080, 60) {
+                            Ok(vd_id) => {
+                                info!(
+                                    "Detected black/headless screen after 2s; switched to virtual display {vd_id}"
+                                );
+                                current_cfg.display_id = vd_id;
+                                match build_capturer(&current_cfg, &mut live_displays) {
+                                    Ok((cap, src_name)) => {
+                                        capturer = Some(cap);
+                                        active_source_name = src_name;
+                                        capture_ready.store(true, Ordering::Relaxed);
+                                        last_reported_err = None;
+                                        last_frame = None;
+                                        capture_started_at = Instant::now();
+                                        force_keyframe.store(true, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        capturer = None;
+                                        capture_ready.store(false, Ordering::Relaxed);
+                                        let msg = e.to_string();
+                                        warn!("Real screen capture after virtual display failed: {msg}");
+                                        let _ = ctrl_tx.send(ControlMessage::CaptureError {
+                                            message: msg.clone(),
+                                        });
+                                        last_reported_err = Some(msg);
+                                        last_capture_retry = Instant::now();
+                                    }
                                 }
-                                Err(e) => {
-                                    capturer = None;
-                                    capture_ready.store(false, Ordering::Relaxed);
-                                    let msg = e.to_string();
-                                    warn!("Real screen capture after virtual display failed: {msg}");
-                                    let _ = ctrl_tx.send(ControlMessage::CaptureError {
-                                        message: msg.clone(),
-                                    });
-                                    last_reported_err = Some(msg);
-                                    last_capture_retry = Instant::now();
-                                }
+                                continue;
                             }
-                            continue;
+                            Err(e) => warn!("headless virtual display auto-recovery failed: {e}"),
                         }
-                        Err(e) => warn!("headless virtual display auto-recovery failed: {e}"),
                     }
                 }
                 f
@@ -714,38 +718,42 @@ fn run_video_pipeline(
                     && !headless_fallback_tried
                     && capture_started_at.elapsed() >= Duration::from_secs(2)
                 {
-                    headless_fallback_tried = true;
-                    match ensure_virtual_display(1920, 1080, 60) {
-                        Ok(vd_id) => {
-                            info!(
-                                "No screen frames received after 2s; switched to virtual display {vd_id}"
-                            );
-                            current_cfg.display_id = vd_id;
-                            match build_capturer(&current_cfg, &mut live_displays) {
-                                Ok((cap, src_name)) => {
-                                    capturer = Some(cap);
-                                    active_source_name = src_name;
-                                    capture_ready.store(true, Ordering::Relaxed);
-                                    last_reported_err = None;
-                                    last_frame = None;
-                                    capture_started_at = Instant::now();
-                                    force_keyframe.store(true, Ordering::Relaxed);
+                    if has_physical_display() {
+                        wake_display();
+                    } else {
+                        headless_fallback_tried = true;
+                        match ensure_virtual_display(1920, 1080, 60) {
+                            Ok(vd_id) => {
+                                info!(
+                                    "No screen frames received after 2s; switched to virtual display {vd_id}"
+                                );
+                                current_cfg.display_id = vd_id;
+                                match build_capturer(&current_cfg, &mut live_displays) {
+                                    Ok((cap, src_name)) => {
+                                        capturer = Some(cap);
+                                        active_source_name = src_name;
+                                        capture_ready.store(true, Ordering::Relaxed);
+                                        last_reported_err = None;
+                                        last_frame = None;
+                                        capture_started_at = Instant::now();
+                                        force_keyframe.store(true, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        capturer = None;
+                                        capture_ready.store(false, Ordering::Relaxed);
+                                        let msg = e.to_string();
+                                        warn!("Real screen capture after virtual display failed: {msg}");
+                                        let _ = ctrl_tx.send(ControlMessage::CaptureError {
+                                            message: msg.clone(),
+                                        });
+                                        last_reported_err = Some(msg);
+                                        last_capture_retry = Instant::now();
+                                    }
                                 }
-                                Err(e) => {
-                                    capturer = None;
-                                    capture_ready.store(false, Ordering::Relaxed);
-                                    let msg = e.to_string();
-                                    warn!("Real screen capture after virtual display failed: {msg}");
-                                    let _ = ctrl_tx.send(ControlMessage::CaptureError {
-                                        message: msg.clone(),
-                                    });
-                                    last_reported_err = Some(msg);
-                                    last_capture_retry = Instant::now();
-                                }
+                                continue;
                             }
-                            continue;
+                            Err(e) => warn!("headless virtual display auto-recovery failed: {e}"),
                         }
-                        Err(e) => warn!("headless virtual display auto-recovery failed: {e}"),
                     }
                 }
                 let needs_refresh = force_keyframe.load(Ordering::Relaxed)
@@ -788,8 +796,8 @@ fn run_video_pipeline(
         let h = fast_frame_hash(&frame.bgra);
         if !kf && !from_cache && h == last_frame_hash {
             unchanged_streak = unchanged_streak.saturating_add(1);
-            // Smart VFR: after 30 identical frames, throttle to ~5fps keepalive to save CPU/Wi-Fi.
-            if unchanged_streak > 30 && last_sent_at.elapsed() < Duration::from_millis(200) {
+            // Smart VFR: after ~1.5s (90 identical frames), gently throttle to ~12.5fps keepalive.
+            if unchanged_streak > 90 && last_sent_at.elapsed() < Duration::from_millis(80) {
                 continue;
             }
         } else {

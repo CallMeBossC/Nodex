@@ -6,6 +6,7 @@ DIST_DIR="$ROOT_DIR/dist-installers"
 IMAGE_TAG="nodex-linux-builder:ubuntu24"
 PLATFORM="${1:-linux/amd64}"
 INCLUDE_APPIMAGE="${INCLUDE_APPIMAGE:-0}"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
 
 mkdir -p "$DIST_DIR"
 
@@ -35,6 +36,7 @@ docker run --rm --platform "$PLATFORM" \
   -e CARGO_TARGET_DIR=/workspace/target-linux \
   -e APPIMAGE_EXTRACT_AND_RUN=1 \
   -e BUNDLES="$BUNDLES" \
+  -e VERSION="$VERSION" \
   "$IMAGE_TAG" bash -lc '
     set -euo pipefail
     TRIPLE="$(rustc -vV | sed -n "s/host: //p")"
@@ -69,11 +71,11 @@ docker run --rm --platform "$PLATFORM" \
     mkdir -p /workspace/dist-installers
     DEB_FILE="$(find "$CARGO_TARGET_DIR/release/bundle/deb" -name "*.deb" 2>/dev/null | head -n 1 || true)"
     if [[ -n "$DEB_FILE" ]]; then
-      cp "$DEB_FILE" "/workspace/dist-installers/NodeX_0.1.0_linux_amd64.deb"
+      cp "$DEB_FILE" "/workspace/dist-installers/NodeX_${VERSION}_linux_amd64.deb"
     fi
     AI_FILE="$(find "$CARGO_TARGET_DIR/release/bundle/appimage" -name "*.AppImage" 2>/dev/null | head -n 1 || true)"
     if [[ -n "$AI_FILE" ]]; then
-      cp "$AI_FILE" "/workspace/dist-installers/NodeX_0.1.0_linux_amd64.AppImage"
+      cp "$AI_FILE" "/workspace/dist-installers/NodeX_${VERSION}_linux_amd64.AppImage"
     fi
   '
 

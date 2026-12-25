@@ -519,7 +519,8 @@ static NodeXCaptureHandle *nodex_sc_start_once(
     }
     uint32_t outW = (uint32_t)(srcW * scale + 0.5);
     uint32_t outH = (uint32_t)(srcH * scale + 0.5);
-    outW &= ~1u;
+    // Align width to a multiple of 8 so OpenH264 uses its AVX2/wide SIMD path on Windows/Linux.
+    outW &= ~7u;
     outH &= ~1u;
     if (outW < 16) outW = 16;
     if (outH < 16) outH = 16;

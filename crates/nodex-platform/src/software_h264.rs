@@ -1,7 +1,10 @@
 use anyhow::{anyhow, Result};
 use nodex_protocol::VideoCodec;
-use openh264::decoder::Decoder;
-use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode, UsageType};
+use openh264::decoder::{Decoder, DecoderConfig};
+use openh264::encoder::{
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
+    RateControlMode, UsageType,
+};
 use openh264::formats::{BgraSliceU8, YUVBuffer, YUVSource};
 use openh264::OpenH264API;
 
@@ -9,6 +12,7 @@ use crate::{CapturedFrame, DecodedFrame, EncodedPacket, VideoDecoder, VideoEncod
 
 pub struct OpenH264Encoder {
     encoder: Encoder,
+    yuv_buf: YUVBuffer,
     width: u32,
     height: u32,
     fps: u32,
@@ -24,6 +28,7 @@ impl OpenH264Encoder {
         let encoder = build_encoder(fps, bitrate_kbps)?;
         Ok(Self {
             encoder,
+            yuv_buf: YUVBuffer::new(w as usize, h as usize),
             width: w,
             height: h,
             fps: fps.max(1),
@@ -34,12 +39,21 @@ impl OpenH264Encoder {
 
 fn build_encoder(fps: u32, bitrate_kbps: u32) -> Result<Encoder> {
     let bps = bitrate_kbps.max(200).saturating_mul(1000);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4) as u16)
+        .unwrap_or(2);
     let cfg = EncoderConfig::new()
         .bitrate(BitRate::from_bps(bps))
         .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
         .usage_type(UsageType::ScreenContentRealTime)
         .rate_control_mode(RateControlMode::Bitrate)
-        .skip_frames(false);
+        .complexity(Complexity::Low)
+        .num_threads(threads)
+        .adaptive_quantization(false)
+        .background_detection(false)
+        .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 2))
+        .skip_frames(false)
+        .debug(false);
     Encoder::with_api_config(OpenH264API::from_source(), cfg)
         .map_err(|e| anyhow!("init OpenH264 encoder: {e}"))
 }
@@ -54,6 +68,7 @@ impl VideoEncoder for OpenH264Encoder {
         let h = ((frame.height / 2) * 2).max(16) as usize;
         if w as u32 != self.width || h as u32 != self.height {
             self.encoder = build_encoder(self.fps, self.bitrate_kbps)?;
+            self.yuv_buf = YUVBuffer::new(w, h);
             self.width = w as u32;
             self.height = h as u32;
         }
@@ -65,10 +80,10 @@ impl VideoEncoder for OpenH264Encoder {
         } else {
             return Ok(None);
         };
-        let yuv = YUVBuffer::from_rgb_source(bgra_src);
+        self.yuv_buf.read_bgra8(bgra_src);
         let bitstream = self
             .encoder
-            .encode(&yuv)
+            .encode(&self.yuv_buf)
             .map_err(|e| anyhow!("OpenH264 encode failed: {e}"))?;
         let is_keyframe = matches!(bitstream.frame_type(), FrameType::IDR | FrameType::I);
         let data = bitstream.to_vec();
@@ -103,7 +118,8 @@ unsafe impl Send for OpenH264Decoder {}
 impl OpenH264Decoder {
     pub fn new() -> Result<Self> {
         let decoder =
-            Decoder::new().map_err(|e| anyhow!("init OpenH264 decoder: {e}"))?;
+            Decoder::with_api_config(OpenH264API::from_source(), DecoderConfig::new().debug(false))
+                .map_err(|e| anyhow!("init OpenH264 decoder: {e}"))?;
         Ok(Self { decoder })
     }
 }
@@ -120,10 +136,9 @@ impl VideoDecoder for OpenH264Decoder {
         let (w, h) = yuv.dimensions();
         let mut bgra = vec![0u8; w * h * 4];
         yuv.write_rgba8(&mut bgra);
-        // Convert RGBA -> BGRA in-place (swap R and B channels)
+        // Convert RGBA -> BGRA in-place (write_rgba8 already sets alpha = 255)
         for px in bgra.chunks_exact_mut(4) {
             px.swap(0, 2);
-            px[3] = 255;
         }
         Ok(Some(DecodedFrame {
             width: w as u32,

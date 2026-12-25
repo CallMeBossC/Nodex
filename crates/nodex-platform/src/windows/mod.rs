@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -7,10 +8,14 @@ use nodex_protocol::{DisplayDescriptor, InputEvent, KeyCode, MouseButton};
 use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, SRCCOPY,
+    GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HGDIOBJ, HMONITOR,
+    MONITORINFOEXW, SRCCOPY,
 };
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC,
@@ -31,7 +36,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::{CapturedFrame, DisplayRect, InputInjector, ScreenCapturer};
 
-const CAPTUREBLT_FLAG: u32 = 0x4000_0000;
+static DPI_INIT: Once = Once::new();
+
+fn ensure_dpi_aware() {
+    DPI_INIT.call_once(|| unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    });
+}
 
 unsafe extern "system" fn enum_monitor_cb(
     hmonitor: HMONITOR,
@@ -69,6 +80,7 @@ unsafe extern "system" fn enum_monitor_cb(
 }
 
 pub fn list_displays() -> Vec<DisplayDescriptor> {
+    ensure_dpi_aware();
     let mut list: Vec<DisplayDescriptor> = Vec::new();
     unsafe {
         EnumDisplayMonitors(
@@ -116,6 +128,7 @@ impl WinScreenCapturer {
         fps: u32,
         _show_cursor: bool,
     ) -> Result<Self> {
+        ensure_dpi_aware();
         let displays = list_displays();
         let target = displays
             .iter()
@@ -126,18 +139,16 @@ impl WinScreenCapturer {
 
         let src_w = target.width;
         let src_h = target.height;
-        let out_w = if max_width > 0 {
-            src_w.min(max_width)
+        let max_w = if max_width > 0 { max_width } else { src_w };
+        let max_h = if max_height > 0 { max_height } else { src_h };
+        let scale = if src_w > max_w || src_h > max_h {
+            (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64)
         } else {
-            src_w
-        } & !1;
-        let out_h = if max_height > 0 {
-            src_h.min(max_height)
-        } else {
-            src_h
-        } & !1;
-        let out_w = out_w.max(16);
-        let out_h = out_h.max(16);
+            1.0
+        };
+        // Multiple-of-8 width enables OpenH264 AVX2/wide SIMD path
+        let out_w = (((src_w as f64 * scale).round() as u32) & !7).max(16);
+        let out_h = (((src_h as f64 * scale).round() as u32) & !1).max(16);
 
         let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
         if screen_dc.is_null() {
@@ -177,7 +188,11 @@ impl WinScreenCapturer {
             }
             return Err(anyhow!("CreateDIBSection failed"));
         }
-        unsafe { SelectObject(mem_dc, bitmap as HGDIOBJ) };
+        unsafe {
+            SelectObject(mem_dc, bitmap as HGDIOBJ);
+            SetStretchBltMode(mem_dc, HALFTONE);
+            SetBrushOrgEx(mem_dc, 0, 0, std::ptr::null_mut());
+        };
 
         let now = Instant::now();
         Ok(Self {
@@ -210,34 +225,49 @@ impl ScreenCapturer for WinScreenCapturer {
             }
             std::thread::sleep(wait);
         }
-        self.next_tick = Instant::now() + self.frame_interval;
+        self.next_tick += self.frame_interval;
+        let now_after = Instant::now();
+        if now_after > self.next_tick + self.frame_interval * 2 {
+            self.next_tick = now_after + self.frame_interval;
+        }
 
         let ok = unsafe {
-            BitBlt(
-                self.mem_dc,
-                0,
-                0,
-                self.out_w as i32,
-                self.out_h as i32,
-                self.screen_dc,
-                self.src_x,
-                self.src_y,
-                SRCCOPY | CAPTUREBLT_FLAG,
-            )
+            if self.out_w == self.src_w && self.out_h == self.src_h {
+                BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    self.out_w as i32,
+                    self.out_h as i32,
+                    self.screen_dc,
+                    self.src_x,
+                    self.src_y,
+                    SRCCOPY,
+                )
+            } else {
+                StretchBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    self.out_w as i32,
+                    self.out_h as i32,
+                    self.screen_dc,
+                    self.src_x,
+                    self.src_y,
+                    self.src_w as i32,
+                    self.src_h as i32,
+                    SRCCOPY,
+                )
+            }
         };
         if ok == 0 {
-            return Err(anyhow!("BitBlt screen capture failed"));
+            return Err(anyhow!("GDI screen capture failed"));
         }
         let len = (self.out_w as usize) * (self.out_h as usize) * 4;
         let mut bgra = vec![0u8; len];
         unsafe {
             std::ptr::copy_nonoverlapping(self.bits_ptr, bgra.as_mut_ptr(), len);
         }
-        for px in bgra.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        // Suppress unused warnings for source bounds on direct BitBlt
-        let _ = (self.src_w, self.src_h);
         Ok(Some(CapturedFrame {
             width: self.out_w,
             height: self.out_h,
@@ -279,19 +309,20 @@ impl WinInputInjector {
 
 impl InputInjector for WinInputInjector {
     fn inject(&mut self, event: &InputEvent, display_rect: DisplayRect) -> Result<()> {
+        ensure_dpi_aware();
         let mut input: INPUT = unsafe { zeroed() };
         match event {
             InputEvent::MouseMove { norm_x, norm_y } => {
                 let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f64;
                 let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f64;
-                let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as f64;
-                let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as f64;
+                let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) } as f64 - 1.0).max(1.0);
+                let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) } as f64 - 1.0).max(1.0);
                 let abs_x = display_rect.origin_x as f64
-                    + (norm_x.clamp(0.0, 1.0) as f64) * (display_rect.width as f64);
+                    + (norm_x.clamp(0.0, 1.0) as f64) * (display_rect.width.saturating_sub(1) as f64);
                 let abs_y = display_rect.origin_y as f64
-                    + (norm_y.clamp(0.0, 1.0) as f64) * (display_rect.height as f64);
-                let dx = (((abs_x - vx) * 65535.0) / vw).round() as i32;
-                let dy = (((abs_y - vy) * 65535.0) / vh).round() as i32;
+                    + (norm_y.clamp(0.0, 1.0) as f64) * (display_rect.height.saturating_sub(1) as f64);
+                let dx = (((abs_x - vx) * 65535.0) / vw).round().clamp(0.0, 65535.0) as i32;
+                let dy = (((abs_y - vy) * 65535.0) / vh).round().clamp(0.0, 65535.0) as i32;
 
                 input.r#type = INPUT_MOUSE;
                 input.Anonymous = INPUT_0 {

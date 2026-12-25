@@ -208,34 +208,60 @@ export function HostPanel({
           <>
             <div
               className={`flex items-center justify-between gap-4 rounded-xl border px-4 py-3 ${
-                isLight
-                  ? "border-slate-200 bg-slate-50/70"
-                  : "border-slate-800 bg-slate-900/50"
+                status.has_physical_display && status.virtual_display_active
+                  ? isLight
+                    ? "border-amber-300 bg-amber-50/80"
+                    : "border-amber-500/40 bg-amber-500/10"
+                  : isLight
+                    ? "border-slate-200 bg-slate-50/70"
+                    : "border-slate-800 bg-slate-900/50"
               }`}
             >
               <div>
                 <p className={`text-xs font-semibold ${textMain}`}>
-                  无显示器虚拟屏 (1920×1080)
+                  {status.has_physical_display && status.virtual_display_active
+                    ? "已检测到物理显示器，建议关闭虚拟屏"
+                    : "无显示器虚拟屏 (1920×1080)"}
                 </p>
-                <p className={`mt-0.5 text-[11.5px] ${textSub}`}>
-                  {status.virtual_display_active
-                    ? "已启用 · 解决 Mac mini 无外接显示器黑屏问题"
+                <p
+                  className={`mt-0.5 text-[11.5px] ${
+                    status.has_physical_display && status.virtual_display_active
+                      ? isLight
+                        ? "text-amber-800"
+                        : "text-amber-200"
+                      : textSub
+                  }`}
+                >
+                  {status.has_physical_display && status.virtual_display_active
+                    ? "虚拟屏会多出一块看不见的扩展副屏，可能打乱桌面窗口布局；请点击右侧关闭。"
                     : status.has_physical_display
-                      ? "未启用 · 检测到已接物理显示器（也可手动开启虚拟副屏）"
-                      : "未启用 · 检测到无物理显示器，远控连接时会自动开启"}
+                      ? "已检测到物理显示器，无需开启虚拟屏（虚拟屏仅用于无接任何显示器的 Mac mini 防黑屏；在已有显示器的 Mac 上开启会多出一块不可见扩展副屏）。"
+                      : status.virtual_display_active
+                        ? "已启用 · 解决 Mac mini 无外接显示器黑屏问题"
+                        : "未启用 · 检测到无物理显示器，远控连接时会自动开启"}
                 </p>
               </div>
               <button
                 onClick={() => onToggleVirtualDisplay(!status.virtual_display_active)}
                 className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition cursor-pointer ${
-                  status.virtual_display_active
-                    ? isLight
-                      ? "bg-white border border-slate-300 text-slate-700 hover:bg-slate-100"
-                      : "bg-slate-800 text-slate-200 hover:bg-slate-700"
-                    : "bg-blue-600 text-white hover:bg-blue-700"
+                  status.has_physical_display && status.virtual_display_active
+                    ? "bg-amber-600 text-white hover:bg-amber-700"
+                    : status.virtual_display_active
+                      ? isLight
+                        ? "bg-white border border-slate-300 text-slate-700 hover:bg-slate-100"
+                        : "bg-slate-800 text-slate-200 hover:bg-slate-700"
+                      : status.has_physical_display
+                        ? isLight
+                          ? "bg-white border border-slate-300 text-slate-600 hover:bg-slate-100"
+                          : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                        : "bg-blue-600 text-white hover:bg-blue-700"
                 }`}
               >
-                {status.virtual_display_active ? "关闭虚拟屏" : "开启虚拟屏"}
+                {status.virtual_display_active
+                  ? "关闭虚拟屏"
+                  : status.has_physical_display
+                    ? "手动开启虚拟副屏"
+                    : "开启虚拟屏"}
               </button>
             </div>
 

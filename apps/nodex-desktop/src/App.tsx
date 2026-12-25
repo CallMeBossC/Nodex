@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Monitor, Server, Settings, ShieldAlert, Zap } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
+import { Download, Monitor, Server, Settings, ShieldAlert, X, Zap } from "lucide-react";
 import { DeviceGrid } from "./components/DeviceGrid";
 import { HostPanel } from "./components/HostPanel";
 import { PairModal } from "./components/PairModal";
@@ -8,6 +9,9 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import type {
   DeviceCardInfo,
   HostStatusSnapshot,
+  UpdateCheckResult,
+  UpdateProgressEvent,
+  UpdaterSettings,
   ViewerPreferences,
 } from "./types";
 
@@ -45,6 +49,12 @@ export default function App() {
   const [pairTarget, setPairTarget] = useState<DeviceCardInfo | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<ViewerPreferences>(loadPrefs);
+  const [updaterSettings, setUpdaterSettings] = useState<UpdaterSettings | null>(null);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -78,6 +88,98 @@ export default function App() {
     const timer = setInterval(refreshAll, 2000);
     return () => clearInterval(timer);
   }, [refreshAll]);
+
+  const handleCheckUpdate = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setUpdateChecking(true);
+        setUpdateError(null);
+      }
+      try {
+        const res = await invoke<UpdateCheckResult>("check_for_update");
+        setUpdateCheck(res);
+        setUpdateError(null);
+        if (res.has_update) {
+          setUpdateBannerDismissed(false);
+          if (!silent) {
+            showToast(`发现新版本 v${res.latest_version}`);
+          }
+        } else if (!silent) {
+          showToast(`当前已是最新版本 (v${res.current_version})`);
+        }
+      } catch (e) {
+        if (!silent) {
+          setUpdateError(String(e));
+        }
+      } finally {
+        if (!silent) {
+          setUpdateChecking(false);
+        }
+      }
+    },
+    [showToast]
+  );
+
+  const handleDownloadAndInstall = useCallback(async () => {
+    if (!updateCheck?.asset_name) {
+      showToast("当前平台没有可用的安装包资源");
+      return;
+    }
+    setUpdateError(null);
+    try {
+      await invoke<string>("download_and_install_update", {
+        req: {
+          asset_name: updateCheck.asset_name,
+          asset_download_url: updateCheck.asset_download_url,
+          asset_api_url: updateCheck.asset_api_url,
+          asset_size: updateCheck.asset_size,
+          asset_digest: updateCheck.asset_digest,
+        },
+      });
+    } catch (e) {
+      const msg = String(e);
+      setUpdateError(msg);
+      showToast(`更新失败: ${msg}`);
+    }
+  }, [updateCheck, showToast]);
+
+  const handleSaveUpdaterToken = useCallback(
+    async (token: string | null) => {
+      try {
+        const next = await invoke<UpdaterSettings>("set_updater_token", { token });
+        setUpdaterSettings(next);
+        setUpdateError(null);
+        showToast(token ? "已保存 GitHub Token" : "已清除 GitHub Token");
+      } catch (e) {
+        showToast(`保存失败: ${String(e)}`);
+      }
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    invoke<UpdaterSettings>("get_updater_settings")
+      .then(setUpdaterSettings)
+      .catch(() => {});
+
+    let unlisten: (() => void) | null = null;
+    listen<UpdateProgressEvent>("update-progress", (ev) => {
+      setUpdateProgress(ev.payload);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    const autoCheckTimer = setTimeout(() => {
+      handleCheckUpdate(true);
+    }, 2500);
+
+    return () => {
+      clearTimeout(autoCheckTimer);
+      if (unlisten) unlisten();
+    };
+  }, [handleCheckUpdate]);
 
   useEffect(() => {
     const html = document.documentElement;
@@ -214,11 +316,12 @@ export default function App() {
           <nav className="space-y-1">
             {navItems.map(({ key, label, icon: Icon }) => {
               const active = tab === key;
+              const showDot = key === "settings" && Boolean(updateCheck?.has_update);
               return (
                 <button
                   key={key}
                   onClick={() => setTab(key)}
-                  className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs transition cursor-pointer ${
+                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-xs transition cursor-pointer ${
                     active
                       ? isLight
                         ? "bg-blue-50 text-blue-600 font-semibold"
@@ -228,8 +331,13 @@ export default function App() {
                         : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200 font-medium"
                   }`}
                 >
-                  <Icon className="h-4 w-4" />
-                  {label}
+                  <span className="flex items-center gap-2.5">
+                    <Icon className="h-4 w-4" />
+                    {label}
+                  </span>
+                  {showDot && (
+                    <span className="h-2 w-2 rounded-full bg-blue-500" title="有可用更新" />
+                  )}
                 </button>
               );
             })}
@@ -257,6 +365,7 @@ export default function App() {
           {hostStatus && (
             <p className="mt-1 font-mono text-[10.5px] opacity-75">
               :{hostStatus.port}
+              {updaterSettings ? ` · v${updaterSettings.current_version}` : ""}
             </p>
           )}
         </div>
@@ -265,6 +374,56 @@ export default function App() {
       {/* Main Content Area */}
       <main className="flex-1 overflow-y-auto px-7 py-6">
         <div className="mx-auto max-w-4xl space-y-5">
+          {updateCheck?.has_update && !updateBannerDismissed && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs ${
+                isLight
+                  ? "border-blue-200 bg-blue-50 text-blue-900"
+                  : "border-blue-500/30 bg-blue-500/10 text-blue-200"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <Download className="h-4 w-4 shrink-0 text-blue-600" />
+                <span>
+                  发现新版本 <span className="font-mono font-semibold">v{updateCheck.latest_version}</span>
+                  （当前 v{updateCheck.current_version}）
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {updateCheck.asset_name && (
+                  <button
+                    onClick={handleDownloadAndInstall}
+                    disabled={
+                      updateProgress?.stage === "downloading" ||
+                      updateProgress?.stage === "verifying" ||
+                      updateProgress?.stage === "installing"
+                    }
+                    className="rounded-lg bg-blue-600 px-3 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-60 transition cursor-pointer"
+                  >
+                    立即更新
+                  </button>
+                )}
+                <button
+                  onClick={() => setTab("settings")}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                    isLight
+                      ? "border-blue-200 bg-white text-blue-700 hover:bg-blue-100"
+                      : "border-blue-400/40 bg-transparent text-blue-200 hover:bg-blue-500/20"
+                  }`}
+                >
+                  查看详情
+                </button>
+                <button
+                  onClick={() => setUpdateBannerDismissed(true)}
+                  className="rounded-lg p-1 text-blue-500 hover:bg-blue-100/70 transition cursor-pointer"
+                  title="暂不提醒"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {needsMacPermissions && hostStatus && (
             <div
               className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs ${
@@ -388,6 +547,21 @@ export default function App() {
               onConnectLoopback={
                 loopbackDevice ? () => handleConnect(loopbackDevice) : undefined
               }
+              updaterSettings={updaterSettings}
+              updateCheck={updateCheck}
+              updateChecking={updateChecking}
+              updateError={updateError}
+              updateProgress={updateProgress}
+              onCheckUpdate={() => handleCheckUpdate(false)}
+              onDownloadAndInstall={handleDownloadAndInstall}
+              onSaveUpdaterToken={handleSaveUpdaterToken}
+              onOpenReleaseUrl={async (url) => {
+                try {
+                  await invoke("open_release_url", { url });
+                } catch (e) {
+                  showToast(String(e));
+                }
+              }}
             />
           )}
         </div>

@@ -1,3 +1,5 @@
+mod updater;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -695,6 +697,44 @@ fn close_remote_terminal(state: State<'_, AppState>, session_id: u64) {
     }
 }
 
+#[tauri::command]
+fn get_updater_settings(state: State<'_, AppState>) -> updater::UpdaterSettings {
+    updater::get_settings(&state.data_dir)
+}
+
+#[tauri::command]
+fn set_updater_token(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<updater::UpdaterSettings, String> {
+    updater::set_token(&state.data_dir, token)
+}
+
+#[tauri::command]
+async fn check_for_update(state: State<'_, AppState>) -> Result<updater::UpdateCheckResult, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || updater::check_for_update_blocking(&data_dir))
+        .await
+        .map_err(|e| format!("检查更新任务异常：{e}"))?
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: updater::UpdateDownloadRequest,
+) -> Result<String, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || updater::download_and_install_blocking(app, data_dir, req))
+        .await
+        .map_err(|e| format!("下载更新任务异常：{e}"))?
+}
+
+#[tauri::command]
+fn open_release_url(url: String) -> Result<(), String> {
+    updater::open_release_url(&url)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -772,6 +812,11 @@ pub fn run() {
             write_remote_terminal,
             resize_remote_terminal,
             close_remote_terminal,
+            get_updater_settings,
+            set_updater_token,
+            check_for_update,
+            download_and_install_update,
+            open_release_url,
         ])
         .build(tauri::generate_context!())
         .expect("error building NodeX Tauri app")
