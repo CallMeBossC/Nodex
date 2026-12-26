@@ -1,7 +1,14 @@
 use std::collections::HashSet;
 
 use nodex_protocol::{KeyCode, Modifiers};
-use winit::keyboard::{KeyCode as WKey, ModifiersState};
+use winit::keyboard::{Key, KeyCode as WKey, ModifiersState, NamedKey};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslatedKey {
+    Key(KeyCode),
+    ShiftedTap(KeyCode),
+    Ignore,
+}
 
 pub fn should_auto_swap_cmd_ctrl(local_os: &str, remote_os: &str) -> bool {
     let local = local_os.trim().to_ascii_lowercase();
@@ -195,7 +202,119 @@ pub fn translate_keycode(code: WKey, swap_cmd_ctrl: bool) -> KeyCode {
                 KeyCode::MetaRight
             }
         }
+        WKey::Numpad0 => KeyCode::Digit0,
+        WKey::Numpad1 => KeyCode::Digit1,
+        WKey::Numpad2 => KeyCode::Digit2,
+        WKey::Numpad3 => KeyCode::Digit3,
+        WKey::Numpad4 => KeyCode::Digit4,
+        WKey::Numpad5 => KeyCode::Digit5,
+        WKey::Numpad6 => KeyCode::Digit6,
+        WKey::Numpad7 => KeyCode::Digit7,
+        WKey::Numpad8 => KeyCode::Digit8,
+        WKey::Numpad9 => KeyCode::Digit9,
+        WKey::NumpadDecimal => KeyCode::Period,
+        WKey::NumpadComma => KeyCode::Comma,
+        WKey::NumpadEnter => KeyCode::Enter,
+        WKey::NumpadSubtract => KeyCode::Minus,
+        WKey::NumpadDivide => KeyCode::Slash,
+        WKey::NumpadEqual => KeyCode::Equal,
         _ => KeyCode::Unknown(0),
+    }
+}
+
+pub fn translate_key_event(
+    code: WKey,
+    logical_key: &Key,
+    swap_cmd_ctrl: bool,
+) -> TranslatedKey {
+    match code {
+        WKey::NumLock | WKey::NumpadClear => TranslatedKey::Ignore,
+        WKey::NumpadAdd => TranslatedKey::ShiftedTap(KeyCode::Equal),
+        WKey::NumpadMultiply => TranslatedKey::ShiftedTap(KeyCode::Digit8),
+        WKey::NumpadEnter => TranslatedKey::Key(KeyCode::Enter),
+        WKey::NumpadSubtract => TranslatedKey::Key(KeyCode::Minus),
+        WKey::NumpadDivide => TranslatedKey::Key(KeyCode::Slash),
+        WKey::NumpadEqual => TranslatedKey::Key(KeyCode::Equal),
+        WKey::NumpadComma => TranslatedKey::Key(KeyCode::Comma),
+        WKey::Numpad0 => {
+            if matches!(logical_key, Key::Named(NamedKey::Insert)) {
+                TranslatedKey::Key(KeyCode::Insert)
+            } else {
+                TranslatedKey::Key(KeyCode::Digit0)
+            }
+        }
+        WKey::Numpad1 => {
+            if matches!(logical_key, Key::Named(NamedKey::End)) {
+                TranslatedKey::Key(KeyCode::End)
+            } else {
+                TranslatedKey::Key(KeyCode::Digit1)
+            }
+        }
+        WKey::Numpad2 => {
+            if matches!(logical_key, Key::Named(NamedKey::ArrowDown)) {
+                TranslatedKey::Key(KeyCode::ArrowDown)
+            } else {
+                TranslatedKey::Key(KeyCode::Digit2)
+            }
+        }
+        WKey::Numpad3 => {
+            if matches!(logical_key, Key::Named(NamedKey::PageDown)) {
+                TranslatedKey::Key(KeyCode::PageDown)
+            } else {
+                TranslatedKey::Key(KeyCode::Digit3)
+            }
+        }
+        WKey::Numpad4 => {
+            if matches!(logical_key, Key::Named(NamedKey::ArrowLeft)) {
+                TranslatedKey::Key(KeyCode::ArrowLeft)
+            } else {
+                TranslatedKey::Key(KeyCode::Digit4)
+            }
+        }
+        WKey::Numpad5 => {
+            if matches!(logical_key, Key::Named(NamedKey::Clear)) {
+                TranslatedKey::Ignore
+            } else {
+                TranslatedKey::Key(KeyCode::Digit5)
+            }
+        }
+        WKey::Numpad6 => {
+            if matches!(logical_key, Key::Named(NamedKey::ArrowRight)) {
+                TranslatedKey::Key(KeyCode::ArrowRight)
+            } else {
+                TranslatedKey::Key(KeyCode::Digit6)
+            }
+        }
+        WKey::Numpad7 => {
+            if matches!(logical_key, Key::Named(NamedKey::Home)) {
+                TranslatedKey::Key(KeyCode::Home)
+            } else {
+                TranslatedKey::Key(KeyCode::Digit7)
+            }
+        }
+        WKey::Numpad8 => {
+            if matches!(logical_key, Key::Named(NamedKey::ArrowUp)) {
+                TranslatedKey::Key(KeyCode::ArrowUp)
+            } else {
+                TranslatedKey::Key(KeyCode::Digit8)
+            }
+        }
+        WKey::Numpad9 => {
+            if matches!(logical_key, Key::Named(NamedKey::PageUp)) {
+                TranslatedKey::Key(KeyCode::PageUp)
+            } else {
+                TranslatedKey::Key(KeyCode::Digit9)
+            }
+        }
+        WKey::NumpadDecimal => match logical_key {
+            Key::Named(NamedKey::Delete) => TranslatedKey::Key(KeyCode::Delete),
+            Key::Character(s) if s.as_str() == "," => TranslatedKey::Key(KeyCode::Comma),
+            _ => TranslatedKey::Key(KeyCode::Period),
+        },
+        _ => match translate_keycode(code, swap_cmd_ctrl) {
+            KeyCode::Unknown(_) => TranslatedKey::Ignore,
+            key => TranslatedKey::Key(key),
+        },
     }
 }
 
@@ -279,5 +398,89 @@ mod tests {
             true,
         );
         assert!(m_both.meta);
+    }
+
+    #[test]
+    fn numpad_digits_and_operators_map_properly() {
+        let digit_cases = [
+            (WKey::Numpad0, "0", KeyCode::Digit0),
+            (WKey::Numpad1, "1", KeyCode::Digit1),
+            (WKey::Numpad2, "2", KeyCode::Digit2),
+            (WKey::Numpad3, "3", KeyCode::Digit3),
+            (WKey::Numpad4, "4", KeyCode::Digit4),
+            (WKey::Numpad5, "5", KeyCode::Digit5),
+            (WKey::Numpad6, "6", KeyCode::Digit6),
+            (WKey::Numpad7, "7", KeyCode::Digit7),
+            (WKey::Numpad8, "8", KeyCode::Digit8),
+            (WKey::Numpad9, "9", KeyCode::Digit9),
+            (WKey::NumpadDecimal, ".", KeyCode::Period),
+            (WKey::NumpadDecimal, ",", KeyCode::Comma),
+        ];
+        for (wkey, ch, expected) in digit_cases {
+            assert_eq!(
+                translate_key_event(wkey, &Key::Character(ch.into()), false),
+                TranslatedKey::Key(expected)
+            );
+        }
+
+        assert_eq!(
+            translate_key_event(WKey::NumpadEnter, &Key::Named(NamedKey::Enter), false),
+            TranslatedKey::Key(KeyCode::Enter)
+        );
+        assert_eq!(
+            translate_key_event(WKey::NumpadSubtract, &Key::Character("-".into()), false),
+            TranslatedKey::Key(KeyCode::Minus)
+        );
+        assert_eq!(
+            translate_key_event(WKey::NumpadDivide, &Key::Character("/".into()), false),
+            TranslatedKey::Key(KeyCode::Slash)
+        );
+        assert_eq!(
+            translate_key_event(WKey::NumpadEqual, &Key::Character("=".into()), false),
+            TranslatedKey::Key(KeyCode::Equal)
+        );
+        assert_eq!(
+            translate_key_event(WKey::NumpadComma, &Key::Character(",".into()), false),
+            TranslatedKey::Key(KeyCode::Comma)
+        );
+        assert_eq!(
+            translate_key_event(WKey::NumpadAdd, &Key::Character("+".into()), false),
+            TranslatedKey::ShiftedTap(KeyCode::Equal)
+        );
+        assert_eq!(
+            translate_key_event(WKey::NumpadMultiply, &Key::Character("*".into()), false),
+            TranslatedKey::ShiftedTap(KeyCode::Digit8)
+        );
+        assert_eq!(
+            translate_key_event(WKey::NumLock, &Key::Named(NamedKey::NumLock), false),
+            TranslatedKey::Ignore
+        );
+        assert_eq!(
+            translate_key_event(WKey::NumpadClear, &Key::Named(NamedKey::Clear), false),
+            TranslatedKey::Ignore
+        );
+    }
+
+    #[test]
+    fn numpad_numlock_off_navigation_keys() {
+        let nav_cases = [
+            (WKey::Numpad0, NamedKey::Insert, TranslatedKey::Key(KeyCode::Insert)),
+            (WKey::Numpad1, NamedKey::End, TranslatedKey::Key(KeyCode::End)),
+            (WKey::Numpad2, NamedKey::ArrowDown, TranslatedKey::Key(KeyCode::ArrowDown)),
+            (WKey::Numpad3, NamedKey::PageDown, TranslatedKey::Key(KeyCode::PageDown)),
+            (WKey::Numpad4, NamedKey::ArrowLeft, TranslatedKey::Key(KeyCode::ArrowLeft)),
+            (WKey::Numpad5, NamedKey::Clear, TranslatedKey::Ignore),
+            (WKey::Numpad6, NamedKey::ArrowRight, TranslatedKey::Key(KeyCode::ArrowRight)),
+            (WKey::Numpad7, NamedKey::Home, TranslatedKey::Key(KeyCode::Home)),
+            (WKey::Numpad8, NamedKey::ArrowUp, TranslatedKey::Key(KeyCode::ArrowUp)),
+            (WKey::Numpad9, NamedKey::PageUp, TranslatedKey::Key(KeyCode::PageUp)),
+            (WKey::NumpadDecimal, NamedKey::Delete, TranslatedKey::Key(KeyCode::Delete)),
+        ];
+        for (wkey, named, expected) in nav_cases {
+            assert_eq!(
+                translate_key_event(wkey, &Key::Named(named), false),
+                expected
+            );
+        }
     }
 }

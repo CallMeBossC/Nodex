@@ -5,7 +5,7 @@ mod hud;
 mod keymap;
 mod renderer;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ use winit::window::{Window, WindowId};
 
 use crate::client::{spawn_client_thread, ClientCommand, SharedViewerState, ViewerConnectOptions};
 use crate::hud::HudAction;
-use crate::keymap::{effective_modifiers, translate_keycode};
+use crate::keymap::{effective_modifiers, translate_key_event, TranslatedKey};
 use crate::renderer::GpuRenderer;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -113,6 +113,7 @@ struct ViewerApp {
     cmd_tx: Option<mpsc::UnboundedSender<ClientCommand>>,
     modifiers: ModifiersState,
     pressed_remote_keys: HashSet<KeyCode>,
+    active_physical_keys: HashMap<WKey, KeyCode>,
     pointer_over_hud: bool,
     last_cursor: (f32, f32),
     pending_mouse_move: Option<(f32, f32)>,
@@ -136,8 +137,10 @@ fn is_remote_modifier_key(key: KeyCode) -> bool {
 fn release_all_remote_keys(
     cmd_tx: &Option<mpsc::UnboundedSender<ClientCommand>>,
     pressed_remote_keys: &mut HashSet<KeyCode>,
+    active_physical_keys: &mut HashMap<WKey, KeyCode>,
     modifiers: &mut ModifiersState,
 ) {
+    active_physical_keys.clear();
     if let Some(tx) = cmd_tx {
         let mut non_mods = Vec::new();
         let mut mods = Vec::new();
@@ -248,6 +251,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     release_all_remote_keys(
                         &self.cmd_tx,
                         &mut self.pressed_remote_keys,
+                        &mut self.active_physical_keys,
                         &mut self.modifiers,
                     );
                 } else {
@@ -373,34 +377,117 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     if let PhysicalKey::Code(code) = key_ev.physical_key {
                         let pressed = key_ev.state == ElementState::Pressed;
                         let swap = renderer.hud.swap_cmd_ctrl;
-                        let key = translate_keycode(code, swap);
-                        let modifiers = effective_modifiers(
-                            self.modifiers,
-                            key,
-                            pressed,
-                            &self.pressed_remote_keys,
-                            swap,
-                        );
-                        if pressed {
-                            self.pressed_remote_keys.insert(key);
-                        } else {
-                            self.pressed_remote_keys.remove(&key);
-                        }
-                        if pressed
-                            && key == KeyCode::V
-                            && (modifiers.ctrl || modifiers.meta)
-                            && renderer.hud.clipboard_sync
-                        {
-                            if let Some(tx) = &self.cmd_tx {
-                                let _ = tx.send(ClientCommand::SyncClipboardNow);
+                        if !pressed {
+                            if let Some(active_key) = self.active_physical_keys.remove(&code) {
+                                let modifiers = effective_modifiers(
+                                    self.modifiers,
+                                    active_key,
+                                    false,
+                                    &self.pressed_remote_keys,
+                                    swap,
+                                );
+                                self.pressed_remote_keys.remove(&active_key);
+                                if let Some(tx) = &self.cmd_tx {
+                                    let _ = tx.send(ClientCommand::Input(InputEvent::Key {
+                                        key: active_key,
+                                        pressed: false,
+                                        modifiers,
+                                    }));
+                                }
+                                window.request_redraw();
+                                return;
                             }
                         }
-                        if let Some(tx) = &self.cmd_tx {
-                            let _ = tx.send(ClientCommand::Input(InputEvent::Key {
-                                key,
-                                pressed,
-                                modifiers,
-                            }));
+                        match translate_key_event(code, &key_ev.logical_key, swap) {
+                            TranslatedKey::Ignore => {}
+                            TranslatedKey::ShiftedTap(tap_key) => {
+                                if pressed {
+                                    let base_mods = effective_modifiers(
+                                        self.modifiers,
+                                        tap_key,
+                                        true,
+                                        &self.pressed_remote_keys,
+                                        swap,
+                                    );
+                                    let shift_already_held = base_mods.shift;
+                                    let mut shifted_mods = base_mods;
+                                    shifted_mods.shift = true;
+                                    if let Some(tx) = &self.cmd_tx {
+                                        if !shift_already_held {
+                                            let _ =
+                                                tx.send(ClientCommand::Input(InputEvent::Key {
+                                                    key: KeyCode::ShiftLeft,
+                                                    pressed: true,
+                                                    modifiers: shifted_mods,
+                                                }));
+                                        }
+                                        let _ = tx.send(ClientCommand::Input(InputEvent::Key {
+                                            key: tap_key,
+                                            pressed: true,
+                                            modifiers: shifted_mods,
+                                        }));
+                                        let _ = tx.send(ClientCommand::Input(InputEvent::Key {
+                                            key: tap_key,
+                                            pressed: false,
+                                            modifiers: shifted_mods,
+                                        }));
+                                        if !shift_already_held {
+                                            let mut restored_mods = base_mods;
+                                            restored_mods.shift = false;
+                                            let _ =
+                                                tx.send(ClientCommand::Input(InputEvent::Key {
+                                                    key: KeyCode::ShiftLeft,
+                                                    pressed: false,
+                                                    modifiers: restored_mods,
+                                                }));
+                                        }
+                                    }
+                                }
+                            }
+                            TranslatedKey::Key(key) => {
+                                let modifiers = effective_modifiers(
+                                    self.modifiers,
+                                    key,
+                                    pressed,
+                                    &self.pressed_remote_keys,
+                                    swap,
+                                );
+                                if pressed {
+                                    if let Some(prev) = self.active_physical_keys.insert(code, key) {
+                                        if prev != key {
+                                            self.pressed_remote_keys.remove(&prev);
+                                            if let Some(tx) = &self.cmd_tx {
+                                                let _ = tx.send(ClientCommand::Input(
+                                                    InputEvent::Key {
+                                                        key: prev,
+                                                        pressed: false,
+                                                        modifiers,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    self.pressed_remote_keys.insert(key);
+                                } else {
+                                    self.pressed_remote_keys.remove(&key);
+                                }
+                                if pressed
+                                    && key == KeyCode::V
+                                    && (modifiers.ctrl || modifiers.meta)
+                                    && renderer.hud.clipboard_sync
+                                {
+                                    if let Some(tx) = &self.cmd_tx {
+                                        let _ = tx.send(ClientCommand::SyncClipboardNow);
+                                    }
+                                }
+                                if let Some(tx) = &self.cmd_tx {
+                                    let _ = tx.send(ClientCommand::Input(InputEvent::Key {
+                                        key,
+                                        pressed,
+                                        modifiers,
+                                    }));
+                                }
+                            }
                         }
                     }
                 }
@@ -479,6 +566,7 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                     release_all_remote_keys(
                         &self.cmd_tx,
                         &mut self.pressed_remote_keys,
+                        &mut self.active_physical_keys,
                         &mut self.modifiers,
                     );
                 }
@@ -554,6 +642,7 @@ fn main() -> Result<()> {
         cmd_tx: None,
         modifiers: ModifiersState::default(),
         pressed_remote_keys: HashSet::new(),
+        active_physical_keys: HashMap::new(),
         pointer_over_hud: false,
         last_cursor: (0.0, 0.0),
         pending_mouse_move: None,
