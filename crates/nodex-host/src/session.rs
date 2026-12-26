@@ -554,7 +554,10 @@ fn run_video_pipeline(
             let w = cfg.max_width.clamp(640, 1920);
             let h = cfg.max_height.clamp(360, 1080);
             Ok((
-                Box::new(VirtualTestSource::new(w, h, cfg.fps, virtual_input.clone())),
+                Box::new(
+                    VirtualTestSource::new(w, h, cfg.fps, virtual_input.clone())
+                        .with_show_cursor(cfg.show_cursor),
+                ),
                 "virtual".to_string(),
             ))
         };

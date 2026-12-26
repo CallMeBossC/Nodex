@@ -129,6 +129,7 @@ pub struct VirtualTestSource {
     start: Instant,
     next_tick: Instant,
     frame_idx: u64,
+    show_cursor: bool,
     input_state: Arc<Mutex<VirtualInputState>>,
 }
 
@@ -143,8 +144,14 @@ impl VirtualTestSource {
             start: now,
             next_tick: now,
             frame_idx: 0,
+            show_cursor: true,
             input_state,
         }
+    }
+
+    pub fn with_show_cursor(mut self, show_cursor: bool) -> Self {
+        self.show_cursor = show_cursor;
+        self
     }
 
     pub fn render_frame_now(&mut self) -> CapturedFrame {
@@ -250,18 +257,20 @@ impl VirtualTestSource {
         }
 
         // 6. Render live remote cursor crosshair
-        let mx = (input_snapshot.cursor_x * w as f32) as i32;
-        let my = (input_snapshot.cursor_y * h as f32) as i32;
-        let (cr, cg, cb) = if input_snapshot.left_down {
-            (239, 68, 68)
-        } else if input_snapshot.right_down {
-            (168, 85, 247)
-        } else {
-            (16, 185, 129)
-        };
-        fill_rect(&mut bgra, w, h, mx - 18, my - 1, mx + 19, my + 2, cr, cg, cb);
-        fill_rect(&mut bgra, w, h, mx - 1, my - 18, mx + 2, my + 19, cr, cg, cb);
-        fill_circle(&mut bgra, w, h, mx, my, 5, 255, 255, 255);
+        if self.show_cursor {
+            let mx = (input_snapshot.cursor_x * w as f32) as i32;
+            let my = (input_snapshot.cursor_y * h as f32) as i32;
+            let (cr, cg, cb) = if input_snapshot.left_down {
+                (239, 68, 68)
+            } else if input_snapshot.right_down {
+                (168, 85, 247)
+            } else {
+                (16, 185, 129)
+            };
+            fill_rect(&mut bgra, w, h, mx - 18, my - 1, mx + 19, my + 2, cr, cg, cb);
+            fill_rect(&mut bgra, w, h, mx - 1, my - 18, mx + 2, my + 19, cr, cg, cb);
+            fill_circle(&mut bgra, w, h, mx, my, 5, 255, 255, 255);
+        }
 
         CapturedFrame {
             width: self.width,
@@ -415,5 +424,37 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         _ => [0b00000; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_test_source_respects_show_cursor() {
+        let state = Arc::new(Mutex::new(VirtualInputState {
+            cursor_x: 0.92,
+            cursor_y: 0.10,
+            ..Default::default()
+        }));
+        let mut with_cursor =
+            VirtualTestSource::new(1280, 720, 60, state.clone()).with_show_cursor(true);
+        let mut without_cursor =
+            VirtualTestSource::new(1280, 720, 60, state).with_show_cursor(false);
+
+        let f_on = with_cursor.render_frame_now();
+        let f_off = without_cursor.render_frame_now();
+
+        let mx = (0.92 * 1280.0) as usize;
+        let my = (0.10 * 720.0) as usize;
+        let idx = (my * 1280 + mx) * 4;
+
+        assert_eq!(&f_on.bgra[idx..idx + 3], &[255, 255, 255]);
+        assert!(
+            f_off.bgra[idx] < 100 && f_off.bgra[idx + 1] < 100 && f_off.bgra[idx + 2] < 100,
+            "expected dark background when show_cursor=false, got {:?}",
+            &f_off.bgra[idx..idx + 4]
+        );
     }
 }

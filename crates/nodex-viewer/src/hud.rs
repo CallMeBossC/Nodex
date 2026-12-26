@@ -121,6 +121,26 @@ pub fn draw_hud(
     let danger = Color32::from_rgb(225, 29, 72);
 
     hud.sync_remote_os(&tel.server_os);
+    if tel.connected {
+        if !tel.supported_codecs.is_empty()
+            && !tel.supported_codecs.contains(&hud.current_cfg.codec)
+        {
+            hud.current_cfg.codec = tel.codec;
+        }
+        if hud.current_cfg.display_id == 0 && !tel.displays.is_empty() {
+            let candidates = tel
+                .displays
+                .iter()
+                .filter(|d| !(tel.capture_source == "screen" && d.id == 9999));
+            if let Some(primary) = candidates
+                .clone()
+                .find(|d| d.is_primary)
+                .or_else(|| candidates.clone().next())
+            {
+                hud.current_cfg.display_id = primary.id;
+            }
+        }
+    }
     ctx.set_visuals(egui::Visuals::light());
 
     // Waiting / Connecting / No-frame-yet / Error centered card
@@ -497,6 +517,12 @@ pub fn draw_hud(
                                 actions.push(HudAction::KeymapToggled);
                             }
                             ui.checkbox(&mut hud.show_stats_overlay, "性能浮窗");
+                            if ui
+                                .checkbox(&mut hud.current_cfg.show_cursor, "显示远端鼠标")
+                                .changed()
+                            {
+                                actions.push(HudAction::UpdateStream(hud.current_cfg.clone()));
+                            }
                             ui.checkbox(&mut hud.lock_on_disconnect, "断开后锁屏");
                         });
 

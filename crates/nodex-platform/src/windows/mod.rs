@@ -31,8 +31,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+    DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING,
+    DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYCURSOR,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
 };
 
 use crate::{CapturedFrame, DisplayRect, InputInjector, ScreenCapturer};
@@ -118,6 +119,7 @@ pub struct WinScreenCapturer {
     mem_dc: HDC,
     bitmap: HGDIOBJ,
     bits_ptr: *mut u8,
+    show_cursor: bool,
     frame_interval: Duration,
     start: Instant,
     next_tick: Instant,
@@ -131,7 +133,7 @@ impl WinScreenCapturer {
         max_width: u32,
         max_height: u32,
         fps: u32,
-        _show_cursor: bool,
+        show_cursor: bool,
     ) -> Result<Self> {
         ensure_dpi_aware();
         let displays = list_displays();
@@ -210,10 +212,77 @@ impl WinScreenCapturer {
             mem_dc,
             bitmap: bitmap as HGDIOBJ,
             bits_ptr: bits as *mut u8,
+            show_cursor,
             frame_interval: Duration::from_secs_f64(1.0 / fps.max(1).min(240) as f64),
             start: now,
             next_tick: now,
         })
+    }
+
+    fn draw_cursor(&self) {
+        unsafe {
+            let mut ci: CURSORINFO = zeroed();
+            ci.cbSize = size_of::<CURSORINFO>() as u32;
+            if GetCursorInfo(&mut ci) == 0
+                || (ci.flags & CURSOR_SHOWING) == 0
+                || ci.hCursor.is_null()
+            {
+                return;
+            }
+
+            let mut ii: ICONINFO = zeroed();
+            let (hot_x, hot_y) = if GetIconInfo(ci.hCursor, &mut ii) != 0 {
+                let hx = ii.xHotspot as i32;
+                let hy = ii.yHotspot as i32;
+                if !ii.hbmMask.is_null() {
+                    DeleteObject(ii.hbmMask as HGDIOBJ);
+                }
+                if !ii.hbmColor.is_null() {
+                    DeleteObject(ii.hbmColor as HGDIOBJ);
+                }
+                (hx, hy)
+            } else {
+                (0, 0)
+            };
+
+            let rel_x = ci.ptScreenPos.x - self.src_x - hot_x;
+            let rel_y = ci.ptScreenPos.y - self.src_y - hot_y;
+            if rel_x < -128
+                || rel_y < -128
+                || rel_x >= self.src_w as i32 + 128
+                || rel_y >= self.src_h as i32 + 128
+            {
+                return;
+            }
+
+            let (draw_x, draw_y, draw_w, draw_h) =
+                if self.out_w == self.src_w && self.out_h == self.src_h {
+                    (rel_x, rel_y, 0, 0)
+                } else {
+                    let sx = self.out_w as f64 / self.src_w as f64;
+                    let sy = self.out_h as f64 / self.src_h as f64;
+                    let cw = GetSystemMetrics(SM_CXCURSOR).max(16);
+                    let ch = GetSystemMetrics(SM_CYCURSOR).max(16);
+                    (
+                        (rel_x as f64 * sx).round() as i32,
+                        (rel_y as f64 * sy).round() as i32,
+                        ((cw as f64 * sx).round() as i32).max(8),
+                        ((ch as f64 * sy).round() as i32).max(8),
+                    )
+                };
+
+            DrawIconEx(
+                self.mem_dc,
+                draw_x,
+                draw_y,
+                ci.hCursor,
+                draw_w,
+                draw_h,
+                0,
+                std::ptr::null_mut(),
+                DI_NORMAL,
+            );
+        }
     }
 }
 
@@ -266,6 +335,9 @@ impl ScreenCapturer for WinScreenCapturer {
         };
         if ok == 0 {
             return Err(anyhow!("GDI screen capture failed"));
+        }
+        if self.show_cursor {
+            self.draw_cursor();
         }
         let len = (self.out_w as usize) * (self.out_h as usize) * 4;
         let mut bgra = vec![0u8; len];

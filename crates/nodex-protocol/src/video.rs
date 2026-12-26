@@ -448,6 +448,11 @@ mod tests {
     }
 
     #[test]
+    fn stream_config_defaults_to_hiding_remote_cursor() {
+        assert!(!StreamConfig::default().show_cursor);
+    }
+
+    #[test]
     fn control_message_capture_error_roundtrip() {
         let msg = ControlMessage::CaptureError {
             message: "缺少屏幕录制权限 (SCStreamError -3801)".to_string(),

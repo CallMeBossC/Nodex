@@ -130,7 +130,7 @@ impl Default for StreamConfig {
             bitrate_kbps: 20_000,
             chroma_444: false,
             display_id: 0,
-            show_cursor: true,
+            show_cursor: false,
             max_width: 1920,
             max_height: 1080,
         }

@@ -329,6 +329,7 @@ async fn run_client_session(
     if !common_codecs.contains(&start_cfg.codec) {
         start_cfg.codec = common_codecs[0];
     }
+    let active_common_codecs = common_codecs.clone();
     if start_cfg.display_id == 0 {
         let candidates = displays
             .iter()
@@ -341,6 +342,7 @@ async fn run_client_session(
             start_cfg.display_id = primary.id;
         }
     }
+    let mut active_display_id = start_cfg.display_id;
 
     {
         let mut t = shared.telemetry.lock().unwrap();
@@ -718,10 +720,19 @@ async fn run_client_session(
                             break;
                         }
                     }
-                    ClientCommand::UpdateStream(cfg) => {
+                    ClientCommand::UpdateStream(mut cfg) => {
+                        if !active_common_codecs.contains(&cfg.codec) {
+                            cfg.codec = active_common_codecs[0];
+                        }
+                        if cfg.display_id == 0 && active_display_id != 0 {
+                            cfg.display_id = active_display_id;
+                        } else if cfg.display_id != 0 {
+                            active_display_id = cfg.display_id;
+                        }
                         let _ = ctrl_tx.send(ControlMessage::UpdateStream(cfg));
                     }
                     ClientCommand::SelectDisplay(did) => {
+                        active_display_id = did;
                         let _ = ctrl_tx.send(ControlMessage::SelectDisplay { display_id: did });
                     }
                     ClientCommand::RequestKeyFrame => {

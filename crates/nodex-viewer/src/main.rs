@@ -86,6 +86,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     chroma_444: bool,
 
+    /// Show remote host mouse cursor in captured video stream
+    #[arg(long, default_value_t = false)]
+    show_cursor: bool,
+
     /// Mark session as localhost loopback
     #[arg(long, default_value_t = false)]
     loopback: bool,
@@ -532,7 +536,7 @@ fn main() -> Result<()> {
             bitrate_kbps: args.bitrate_kbps,
             chroma_444: args.chroma_444,
             display_id: 0,
-            show_cursor: true,
+            show_cursor: args.show_cursor,
             max_width: 1920,
             max_height: 1080,
         },
