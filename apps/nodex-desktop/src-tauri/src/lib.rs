@@ -20,7 +20,11 @@ use nodex_protocol::{
 use nodex_transport::{open_typed_bi_stream, read_framed, write_framed, QuicClient};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, State};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::MouseButtonState;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
@@ -30,6 +34,40 @@ pub struct AppState {
     data_dir: PathBuf,
     terminals: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<TerminalMessage>>>>,
     next_term_id: AtomicU64,
+    tray_status_item: Arc<Mutex<Option<MenuItem<tauri::Wry>>>>,
+    tray_toggle_item: Arc<Mutex<Option<MenuItem<tauri::Wry>>>>,
+}
+
+fn show_main_window(app: &AppHandle) {
+    let win = app
+        .get_webview_window("main")
+        .or_else(|| app.webview_windows().values().next().cloned());
+    if let Some(window) = win {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn sync_tray_host_status(state: &AppState, running: bool) {
+    let status_item = state.tray_status_item.lock().unwrap().clone();
+    let toggle_item = state.tray_toggle_item.lock().unwrap().clone();
+    if let Some(item) = status_item {
+        let text = if running {
+            format!("NodeX v{} · 可被控制", env!("CARGO_PKG_VERSION"))
+        } else {
+            format!("NodeX v{} · 已暂停被控", env!("CARGO_PKG_VERSION"))
+        };
+        let _ = item.set_text(text);
+    }
+    if let Some(item) = toggle_item {
+        let text = if running {
+            "暂停被控服务"
+        } else {
+            "开启被控服务"
+        };
+        let _ = item.set_text(text);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +138,7 @@ fn get_host_status(state: State<'_, AppState>) -> HostStatusSnapshot {
 #[tauri::command]
 fn toggle_host(state: State<'_, AppState>, enabled: bool) -> HostStatusSnapshot {
     state.host.set_accepting(enabled);
+    sync_tray_host_status(&state, enabled);
     state.host.status()
 }
 
@@ -786,10 +825,138 @@ pub fn run() {
         data_dir,
         terminals: Arc::new(Mutex::new(HashMap::new())),
         next_term_id: AtomicU64::new(1),
+        tray_status_item: Arc::new(Mutex::new(None)),
+        tray_toggle_item: Arc::new(Mutex::new(None)),
     };
+
+    #[cfg(target_os = "macos")]
+    let focus_gen = Arc::new(AtomicU64::new(0));
+    #[cfg(target_os = "macos")]
+    let focus_gen_win = focus_gen.clone();
 
     tauri::Builder::default()
         .manage(app_state)
+        .setup(|app| {
+            let status_item = MenuItem::with_id(
+                app,
+                "tray_status",
+                format!("NodeX v{} · 可被控制", env!("CARGO_PKG_VERSION")),
+                false,
+                None::<&str>,
+            )?;
+            let show_item =
+                MenuItem::with_id(app, "tray_show", "打开主界面", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let toggle_item =
+                MenuItem::with_id(app, "tray_toggle_host", "暂停被控服务", true, None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit_item =
+                MenuItem::with_id(app, "tray_quit", "退出 NodeX", true, None::<&str>)?;
+
+            {
+                let state = app.state::<AppState>();
+                *state.tray_status_item.lock().unwrap() = Some(status_item.clone());
+                *state.tray_toggle_item.lock().unwrap() = Some(toggle_item.clone());
+            }
+
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &status_item,
+                    &show_item,
+                    &sep1,
+                    &toggle_item,
+                    &sep2,
+                    &quit_item,
+                ],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("nodex-tray")
+                .menu(&menu)
+                .tooltip("NodeX · 局域网远程控制");
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                tray_builder = tray_builder.show_menu_on_left_click(true);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                tray_builder = tray_builder.show_menu_on_left_click(false);
+            }
+
+            tray_builder
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "tray_show" => show_main_window(app),
+                    "tray_toggle_host" => {
+                        let state = app.state::<AppState>();
+                        let next = !state.host.status().running;
+                        state.host.set_accepting(next);
+                        sync_tray_host_status(&state, next);
+                    }
+                    "tray_quit" => {
+                        app.state::<AppState>().host.shutdown();
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| match event {
+                    #[cfg(not(target_os = "macos"))]
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } => {
+                        show_main_window(tray.app_handle());
+                    }
+                    TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        show_main_window(tray.app_handle());
+                    }
+                    _ => {}
+                })
+                .build(app)?;
+            Ok(())
+        })
+        .on_window_event(move |window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                if window.is_visible().unwrap_or(false) && window.is_minimized().unwrap_or(false) {
+                    let _ = window.hide();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            WindowEvent::Focused(focused) => {
+                if *focused {
+                    focus_gen_win.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    let gen = focus_gen_win.fetch_add(1, Ordering::SeqCst) + 1;
+                    let win = window.clone();
+                    let fg = focus_gen_win.clone();
+                    std::thread::spawn(move || {
+                        for delay_ms in [150u64, 250, 350] {
+                            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                            if fg.load(Ordering::SeqCst) != gen {
+                                return;
+                            }
+                            if win.is_visible().unwrap_or(false)
+                                && win.is_minimized().unwrap_or(false)
+                            {
+                                let _ = win.hide();
+                                return;
+                            }
+                        }
+                    });
+                }
+            }
+            _ => {}
+        })
         .invoke_handler(tauri::generate_handler![
             get_host_status,
             toggle_host,
@@ -816,9 +983,21 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error building NodeX Tauri app")
-        .run(move |_app, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(move |app, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows {
+                    show_main_window(app);
+                }
+            }
+            tauri::RunEvent::Exit => {
                 host.shutdown();
+            }
+            _ => {
+                let _ = app;
             }
         });
 }

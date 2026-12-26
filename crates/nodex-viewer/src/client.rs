@@ -47,6 +47,7 @@ pub struct SessionTelemetry {
     pub host_encode_ms: f32,
     pub decode_ms: f32,
     pub bitrate_mbps: f32,
+    pub packet_loss_pct: f32,
     pub fec_recovered: u64,
     pub dropped_frames: u64,
     pub width: u32,
@@ -73,6 +74,7 @@ impl Default for SessionTelemetry {
             host_encode_ms: 0.0,
             decode_ms: 0.0,
             bitrate_mbps: 0.0,
+            packet_loss_pct: 0.0,
             fec_recovered: 0,
             dropped_frames: 0,
             width: 0,
@@ -110,6 +112,14 @@ impl Default for SharedViewerState {
             latest_frame: Arc::new(Mutex::new(None)),
             telemetry: Arc::new(Mutex::new(SessionTelemetry::default())),
         }
+    }
+}
+
+pub fn compute_loss_pct(expected: u64, lost: u64) -> f32 {
+    if expected == 0 {
+        0.0
+    } else {
+        ((lost as f32 / expected as f32) * 100.0).clamp(0.0, 100.0)
     }
 }
 
@@ -637,60 +647,103 @@ async fn run_client_session(
             .expect("spawn viewer decode thread");
 
         let mut stats_start = Instant::now();
+        let mut stats_tick = tokio::time::interval(Duration::from_millis(500));
+        stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so the first stats window spans ~500ms.
+        stats_tick.tick().await;
         let mut bytes_rx = 0usize;
         let mut last_kf_req = Instant::now() - Duration::from_secs(1);
+        let mut prev_expected_pkts = 0u64;
+        let mut prev_lost_pkts = 0u64;
+        let mut loss_window = std::collections::VecDeque::<(u64, u64)>::new();
 
         loop {
-            let dgram = match conn_video.read_datagram().await {
-                Ok(d) => d,
-                Err(_) => break,
-            };
-            bytes_rx += dgram.len();
+            tokio::select! {
+                dgram_res = conn_video.read_datagram() => {
+                    let dgram = match dgram_res {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    };
+                    bytes_rx += dgram.len();
 
-            match reassembler.push_datagram(&dgram) {
-                Ok(Some(frame)) => {
-                    fec_recovered_shared.store(
-                        reassembler.total_fec_recovered,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    if let Err(std::sync::mpsc::TrySendError::Full(_)) = dec_tx.try_send(frame) {
-                        reassembler.total_dropped_frames =
-                            reassembler.total_dropped_frames.saturating_add(1);
-                        if last_kf_req.elapsed() > Duration::from_millis(250) {
-                            last_kf_req = Instant::now();
-                            let _ = ctrl_video.send(ControlMessage::RequestKeyFrame {
-                                reason: "decode_backpressure".into(),
-                            });
+                    match reassembler.push_datagram(&dgram) {
+                        Ok(Some(frame)) => {
+                            fec_recovered_shared.store(
+                                reassembler.total_fec_recovered,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            if let Err(std::sync::mpsc::TrySendError::Full(_)) = dec_tx.try_send(frame) {
+                                reassembler.total_dropped_frames =
+                                    reassembler.total_dropped_frames.saturating_add(1);
+                                if last_kf_req.elapsed() > Duration::from_millis(250) {
+                                    last_kf_req = Instant::now();
+                                    let _ = ctrl_video.send(ControlMessage::RequestKeyFrame {
+                                        reason: "decode_backpressure".into(),
+                                    });
+                                }
+                            }
+                            dropped_frames_shared.store(
+                                reassembler.total_dropped_frames,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                         }
+                        Ok(None) => {}
+                        Err(e) => debug!("bad video datagram: {e}"),
+                    }
+
+                    if reassembler.take_needs_keyframe()
+                        && last_kf_req.elapsed() > Duration::from_millis(250)
+                    {
+                        last_kf_req = Instant::now();
+                        let _ = ctrl_video.send(ControlMessage::RequestKeyFrame {
+                            reason: "packet_loss".into(),
+                        });
+                    }
+                }
+                _ = stats_tick.tick() => {
+                    reassembler.evict_expired();
+                    if reassembler.take_needs_keyframe()
+                        && last_kf_req.elapsed() > Duration::from_millis(250)
+                    {
+                        last_kf_req = Instant::now();
+                        let _ = ctrl_video.send(ControlMessage::RequestKeyFrame {
+                            reason: "packet_loss".into(),
+                        });
                     }
                     dropped_frames_shared.store(
                         reassembler.total_dropped_frames,
                         std::sync::atomic::Ordering::Relaxed,
                     );
+
+                    let elapsed = stats_start.elapsed().as_secs_f32().max(0.001);
+                    let cur_expected = reassembler.total_expected_packets;
+                    let cur_lost = reassembler.total_lost_packets;
+                    let d_exp = cur_expected.saturating_sub(prev_expected_pkts);
+                    let d_lost = cur_lost.saturating_sub(prev_lost_pkts);
+                    prev_expected_pkts = cur_expected;
+                    prev_lost_pkts = cur_lost;
+
+                    loss_window.push_back((d_exp, d_lost));
+                    while loss_window.len() > 4 {
+                        loss_window.pop_front();
+                    }
+                    let (win_exp, win_lost) = loss_window
+                        .iter()
+                        .fold((0u64, 0u64), |(ae, al), &(e, l)| {
+                            (ae.saturating_add(e), al.saturating_add(l))
+                        });
+                    let loss_pct = compute_loss_pct(win_exp, win_lost);
+
+                    let mut t = shared_video.telemetry.lock().unwrap();
+                    t.bitrate_mbps = (bytes_rx as f32 * 8.0) / (elapsed * 1_000_000.0);
+                    t.packet_loss_pct = loss_pct;
+                    t.fec_recovered = reassembler.total_fec_recovered;
+                    t.dropped_frames = reassembler.total_dropped_frames;
+                    stats_start = Instant::now();
+                    bytes_rx = 0;
+                    drop(t);
+                    wake_video();
                 }
-                Ok(None) => {}
-                Err(e) => debug!("bad video datagram: {e}"),
-            }
-
-            if reassembler.take_needs_keyframe()
-                && last_kf_req.elapsed() > Duration::from_millis(250)
-            {
-                last_kf_req = Instant::now();
-                let _ = ctrl_video.send(ControlMessage::RequestKeyFrame {
-                    reason: "packet_loss".into(),
-                });
-            }
-
-            if stats_start.elapsed() >= Duration::from_millis(500) {
-                let elapsed = stats_start.elapsed().as_secs_f32().max(0.001);
-                let mut t = shared_video.telemetry.lock().unwrap();
-                t.bitrate_mbps = (bytes_rx as f32 * 8.0) / (elapsed * 1_000_000.0);
-                t.fec_recovered = reassembler.total_fec_recovered;
-                t.dropped_frames = reassembler.total_dropped_frames;
-                stats_start = Instant::now();
-                bytes_rx = 0;
-                drop(t);
-                wake_video();
             }
         }
         drop(dec_tx);
@@ -795,6 +848,8 @@ async fn run_client_session(
         let mut t = shared.telemetry.lock().unwrap();
         t.connected = false;
         t.reconnecting = false;
+        t.bitrate_mbps = 0.0;
+        t.packet_loss_pct = 0.0;
         t.status_text = "会话已断开".to_string();
         drop(t);
         on_wake();
@@ -906,5 +961,14 @@ mod tests {
             negotiate_codecs(&[VideoCodec::Hevc], &[VideoCodec::H264]),
             vec![VideoCodec::H264]
         );
+    }
+
+    #[test]
+    fn compute_loss_pct_handles_edge_cases() {
+        assert_eq!(compute_loss_pct(0, 0), 0.0);
+        assert_eq!(compute_loss_pct(0, 5), 0.0);
+        assert_eq!(compute_loss_pct(100, 0), 0.0);
+        assert!((compute_loss_pct(200, 5) - 2.5).abs() < 0.001);
+        assert_eq!(compute_loss_pct(10, 25), 100.0);
     }
 }

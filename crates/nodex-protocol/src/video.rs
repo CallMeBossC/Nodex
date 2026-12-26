@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -279,8 +279,11 @@ pub struct FrameReassembler {
     last_emitted: Option<u32>,
     max_in_flight: usize,
     frame_timeout: Duration,
+    accounted_dropped_ids: BTreeSet<u32>,
     pub total_fec_recovered: u64,
     pub total_dropped_frames: u64,
+    pub total_expected_packets: u64,
+    pub total_lost_packets: u64,
     pub needs_keyframe: bool,
 }
 
@@ -297,10 +300,24 @@ impl FrameReassembler {
             last_emitted: None,
             max_in_flight,
             frame_timeout,
+            accounted_dropped_ids: BTreeSet::new(),
             total_fec_recovered: 0,
             total_dropped_frames: 0,
+            total_expected_packets: 0,
+            total_lost_packets: 0,
             needs_keyframe: false,
         }
+    }
+
+    fn account_dropped_frame(&mut self, frame_id: u32, frame: &InFlightFrame) {
+        let received_raw = frame.data_shards.len().saturating_sub(frame.fec_recovered);
+        self.total_expected_packets = self
+            .total_expected_packets
+            .saturating_add(frame.total_data as u64);
+        self.total_lost_packets = self
+            .total_lost_packets
+            .saturating_add(frame.total_data.saturating_sub(received_raw) as u64);
+        self.accounted_dropped_ids.insert(frame_id);
     }
 
     /// Consumes a raw QUIC datagram packet and returns a completed frame if ready.
@@ -318,6 +335,7 @@ impl FrameReassembler {
         if let Some(last) = self.last_emitted {
             if last.saturating_sub(header.frame_id) > 10_000 {
                 self.frames.clear();
+                self.accounted_dropped_ids.clear();
                 self.last_emitted = None;
             }
         }
@@ -370,13 +388,44 @@ impl FrameReassembler {
                 if !dropped_older.is_empty() {
                     self.total_dropped_frames += dropped_older.len() as u64;
                     for id in dropped_older {
-                        self.frames.remove(&id);
+                        if let Some(dropped) = self.frames.remove(&id) {
+                            self.account_dropped_frame(id, &dropped);
+                        }
                     }
                     self.needs_keyframe = true;
                 }
+                let is_keyframe = frame.flags & VIDEO_FLAG_KEYFRAME != 0;
+                if let Some(prev) = self.last_emitted {
+                    if header.frame_id > prev + 1 && header.frame_id - prev < 1_000 {
+                        let gap_total = (header.frame_id - prev - 1) as usize;
+                        let already_accounted = self
+                            .accounted_dropped_ids
+                            .range((prev + 1)..header.frame_id)
+                            .count();
+                        let unseen = gap_total.saturating_sub(already_accounted) as u64;
+                        if unseen > 0 {
+                            self.total_dropped_frames =
+                                self.total_dropped_frames.saturating_add(unseen);
+                            self.total_expected_packets =
+                                self.total_expected_packets.saturating_add(unseen);
+                            self.total_lost_packets =
+                                self.total_lost_packets.saturating_add(unseen);
+                            if !is_keyframe {
+                                self.needs_keyframe = true;
+                            }
+                        }
+                    }
+                }
+                self.accounted_dropped_ids.retain(|&id| id > header.frame_id);
+                self.total_expected_packets = self
+                    .total_expected_packets
+                    .saturating_add(frame.total_data as u64);
+                self.total_lost_packets = self
+                    .total_lost_packets
+                    .saturating_add(frame.fec_recovered as u64);
                 self.total_fec_recovered += frame.fec_recovered as u64;
                 self.last_emitted = Some(header.frame_id);
-                if frame.flags & VIDEO_FLAG_KEYFRAME != 0 {
+                if is_keyframe {
                     self.needs_keyframe = false;
                 }
                 return Ok(Some(frame.assemble(header.frame_id)));
@@ -396,16 +445,20 @@ impl FrameReassembler {
             .collect();
         if !expired.is_empty() {
             for id in expired {
-                self.frames.remove(&id);
-                self.total_dropped_frames += 1;
+                if let Some(dropped) = self.frames.remove(&id) {
+                    self.account_dropped_frame(id, &dropped);
+                    self.total_dropped_frames += 1;
+                }
             }
             self.needs_keyframe = true;
         }
         while self.frames.len() > self.max_in_flight {
             if let Some(oldest) = self.frames.keys().next().copied() {
-                self.frames.remove(&oldest);
-                self.total_dropped_frames += 1;
-                self.needs_keyframe = true;
+                if let Some(dropped) = self.frames.remove(&oldest) {
+                    self.account_dropped_frame(oldest, &dropped);
+                    self.total_dropped_frames += 1;
+                    self.needs_keyframe = true;
+                }
             }
         }
     }
@@ -527,5 +580,77 @@ mod tests {
         let frame = result.expect("FEC must recover one dropped shard per group");
         assert_eq!(frame.data, payload);
         assert_eq!(frame.fec_recovered, 2);
+    }
+
+    #[test]
+    fn packet_loss_counters_zero_when_all_shards_arrive() {
+        let payload: Vec<u8> = (0..12_345u32).map(|i| (i * 31 % 251) as u8).collect();
+        let pkts = packetize_frame(1, 1000, VideoCodec::H264, true, false, &payload, 1200, 8);
+        let (hdr0, _) = VideoPacketHeader::decode(&pkts[0]).unwrap();
+        let mut reassembler = FrameReassembler::default();
+        let mut emitted = false;
+        for p in &pkts {
+            if reassembler.push_datagram(p).unwrap().is_some() {
+                emitted = true;
+            }
+        }
+        assert!(emitted);
+        assert_eq!(reassembler.total_expected_packets, hdr0.total_data_shards as u64);
+        assert_eq!(reassembler.total_lost_packets, 0);
+        assert_eq!(reassembler.total_dropped_frames, 0);
+    }
+
+    #[test]
+    fn packet_loss_counters_count_fec_recovered_shards() {
+        let payload: Vec<u8> = (0..25_000u32).map(|i| (i * 13 % 253) as u8).collect();
+        let pkts = packetize_frame(1, 2000, VideoCodec::Hevc, false, false, &payload, 1200, 8);
+        let (hdr0, _) = VideoPacketHeader::decode(&pkts[0]).unwrap();
+        let mut reassembler = FrameReassembler::default();
+        let mut emitted = false;
+        for (i, p) in pkts.iter().enumerate() {
+            if i == 2 || i == 10 {
+                continue;
+            }
+            if reassembler.push_datagram(p).unwrap().is_some() {
+                emitted = true;
+            }
+        }
+        assert!(emitted);
+        assert_eq!(reassembler.total_expected_packets, hdr0.total_data_shards as u64);
+        assert_eq!(reassembler.total_lost_packets, 2);
+        assert_eq!(reassembler.total_fec_recovered, 2);
+    }
+
+    #[test]
+    fn packet_loss_counters_account_dropped_partial_and_unseen_frames_without_double_counting() {
+        let payload: Vec<u8> = (0..6_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let pkts_f1 = packetize_frame(1, 1000, VideoCodec::H264, true, false, &payload, 1200, 0);
+        let pkts_f2 = packetize_frame(2, 2000, VideoCodec::H264, false, false, &payload, 1200, 0);
+        let pkts_f4 = packetize_frame(4, 4000, VideoCodec::H264, false, false, &payload, 1200, 0);
+        let (hdr1, _) = VideoPacketHeader::decode(&pkts_f1[0]).unwrap();
+        let (hdr2, _) = VideoPacketHeader::decode(&pkts_f2[0]).unwrap();
+        let (hdr4, _) = VideoPacketHeader::decode(&pkts_f4[0]).unwrap();
+
+        let mut reassembler = FrameReassembler::default();
+        for p in &pkts_f1 {
+            let _ = reassembler.push_datagram(p).unwrap();
+        }
+        // Only send the first shard of frame 2 (incomplete).
+        let _ = reassembler.push_datagram(&pkts_f2[0]).unwrap();
+        // Frame 3 is completely unseen; frame 4 completes and drops frame 2 + notes unseen frame 3.
+        let mut f4_emitted = false;
+        for p in &pkts_f4 {
+            if reassembler.push_datagram(p).unwrap().is_some() {
+                f4_emitted = true;
+            }
+        }
+        assert!(f4_emitted);
+        let expected_total =
+            hdr1.total_data_shards as u64 + hdr2.total_data_shards as u64 + 1 + hdr4.total_data_shards as u64;
+        let expected_lost = (hdr2.total_data_shards as u64 - 1) + 1;
+        assert_eq!(reassembler.total_expected_packets, expected_total);
+        assert_eq!(reassembler.total_lost_packets, expected_lost);
+        assert_eq!(reassembler.total_dropped_frames, 2);
+        assert!(reassembler.take_needs_keyframe());
     }
 }

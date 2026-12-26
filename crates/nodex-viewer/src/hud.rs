@@ -252,6 +252,13 @@ pub fn draw_hud(
 
     // Optional top-left telemetry overlay (off by default for a clean viewport)
     if tel.connected && hud.show_stats_overlay {
+        let loss_color = if tel.packet_loss_pct >= 5.0 {
+            danger
+        } else if tel.packet_loss_pct >= 1.0 {
+            amber
+        } else {
+            text_muted
+        };
         egui::Area::new(egui::Id::unique("nodex_stats_overlay"))
             .anchor(Align2::LEFT_TOP, Vec2::new(12.0, 12.0))
             .interactable(false)
@@ -265,7 +272,7 @@ pub fn draw_hud(
                         ui.style_mut().spacing.item_spacing = Vec2::new(6.0, 2.0);
                         ui.label(
                             RichText::new(format!(
-                                "{}  {}×{}  {}",
+                                "{}  分辨率: {}×{}  {}",
                                 tel.codec.label(),
                                 tel.width,
                                 tel.height,
@@ -281,20 +288,27 @@ pub fn draw_hud(
                         );
                         ui.label(
                             RichText::new(format!(
-                                "RTT: {:.1} ms   FPS: {:.0}",
-                                tel.rtt_ms, tel.rx_fps
+                                "RTT: {:.1} ms   FPS: {:.0}   速率: {:.1} Mbps",
+                                tel.rtt_ms, tel.rx_fps, tel.bitrate_mbps
                             ))
                             .size(11.0)
                             .color(emerald),
                         );
-                        ui.label(
-                            RichText::new(format!(
-                                "编码: {:.1} ms   解码: {:.1} ms   {:.1} Mbps",
-                                tel.host_encode_ms, tel.decode_ms, tel.bitrate_mbps
-                            ))
-                            .size(11.0)
-                            .color(text_muted),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("丢包率: {:.1}%", tel.packet_loss_pct))
+                                    .size(11.0)
+                                    .color(loss_color),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "  编码: {:.1} ms   解码: {:.1} ms",
+                                    tel.host_encode_ms, tel.decode_ms
+                                ))
+                                .size(11.0)
+                                .color(text_muted),
+                            );
+                        });
                     });
             });
     }
@@ -329,15 +343,35 @@ pub fn draw_hud(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let dot_color = if tel.connected { emerald } else { amber };
+                        let loss_color = if tel.packet_loss_pct >= 5.0 {
+                            danger
+                        } else if tel.packet_loss_pct >= 1.0 {
+                            amber
+                        } else {
+                            text_muted
+                        };
                         ui.colored_label(dot_color, "●");
+                        let capsule_metrics = if tel.width > 0 && tel.height > 0 {
+                            format!(
+                                "{}×{} · {:.0} FPS · {:.0}ms · {:.1} Mbps",
+                                tel.width, tel.height, tel.rx_fps, tel.rtt_ms, tel.bitrate_mbps
+                            )
+                        } else {
+                            format!(
+                                "{:.0} FPS · {:.0}ms · {:.1} Mbps",
+                                tel.rx_fps, tel.rtt_ms, tel.bitrate_mbps
+                            )
+                        };
                         ui.label(
-                            RichText::new(format!(
-                                "{:.0} FPS · {:.0}ms",
-                                tel.rx_fps, tel.rtt_ms
-                            ))
-                            .size(12.0)
-                            .strong()
-                            .color(text_primary),
+                            RichText::new(capsule_metrics)
+                                .size(12.0)
+                                .strong()
+                                .color(text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!("· 丢包 {:.1}%", tel.packet_loss_pct))
+                                .size(11.5)
+                                .color(loss_color),
                         );
                         ui.separator();
 
