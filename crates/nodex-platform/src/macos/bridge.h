@@ -27,6 +27,7 @@ int32_t nodex_macos_request_accessibility_permission(void);
 int32_t nodex_macos_open_settings(int32_t kind); // 0 = screen recording, 1 = accessibility
 int32_t nodex_macos_list_displays(NodeXDisplayInfo *out, int32_t max_count);
 void nodex_macos_lock_screen(void);
+int32_t nodex_macos_is_screen_locked(void);
 void nodex_macos_wake_display(void);
 int32_t nodex_macos_has_physical_display(void);
 uint32_t nodex_macos_ensure_virtual_display(uint32_t width, uint32_t height, uint32_t fps);
@@ -107,6 +108,8 @@ void nodex_input_mouse_move(double x, double y, uint32_t button_mask);
 void nodex_input_mouse_button(double x, double y, uint32_t button, int32_t pressed, int32_t click_count);
 void nodex_input_scroll(double dx, double dy);
 void nodex_input_key(uint16_t vk_code, int32_t pressed, uint32_t modifiers_mask);
+void nodex_input_key_unicode(uint16_t vk_code, uint16_t utf16_char, int32_t pressed, uint32_t modifiers_mask);
+void nodex_input_unicode_str(const uint16_t *chars, size_t len);
 
 #ifdef __cplusplus
 }

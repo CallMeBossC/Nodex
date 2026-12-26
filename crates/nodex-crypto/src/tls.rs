@@ -227,6 +227,7 @@ mod tests {
                 mac_addr: None,
                 os: "macos".into(),
                 trusted_at: Utc::now(),
+                unlock_password_enc: None,
             })
             .unwrap();
         let reloaded = TrustStore::load_or_create(&dir).unwrap();

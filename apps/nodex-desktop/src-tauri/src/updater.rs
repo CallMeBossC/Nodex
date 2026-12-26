@@ -251,11 +251,15 @@ fn emit_progress(app: &AppHandle, event: UpdateProgressEvent) {
     let _ = app.emit("update-progress", event);
 }
 
-pub fn download_and_install_blocking(
+pub fn download_and_install_blocking<F>(
     app: AppHandle,
     data_dir: PathBuf,
     req: UpdateDownloadRequest,
-) -> Result<String, String> {
+    prepare_for_update: F,
+) -> Result<String, String>
+where
+    F: FnOnce(),
+{
     let safe_name = sanitize_asset_name(&req.asset_name);
     let updates_dir = data_dir.join("updates");
     fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
@@ -384,7 +388,13 @@ pub fn download_and_install_blocking(
     fs::rename(&part_path, &final_path).map_err(|e| format!("保存安装包失败：{e}"))?;
 
     let saved = final_path.to_string_lossy().to_string();
-    install_downloaded_asset(&app, &final_path, downloaded, content_len.max(downloaded))?;
+    install_downloaded_asset(
+        &app,
+        &final_path,
+        downloaded,
+        content_len.max(downloaded),
+        prepare_for_update,
+    )?;
     Ok(saved)
 }
 
@@ -424,12 +434,16 @@ fn detect_macos_app_bundle() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn install_downloaded_asset(
+fn install_downloaded_asset<F>(
     app: &AppHandle,
     dmg_path: &Path,
     downloaded: u64,
     total: u64,
-) -> Result<(), String> {
+    prepare_for_update: F,
+) -> Result<(), String>
+where
+    F: FnOnce(),
+{
     let saved = dmg_path.to_string_lossy().to_string();
     if let Some(target_app) = detect_macos_app_bundle() {
         emit_progress(
@@ -439,7 +453,7 @@ fn install_downloaded_asset(
                 downloaded_bytes: downloaded,
                 total_bytes: total,
                 percent: 100.0,
-                message: "正在挂载更新包并准备自动重启…".to_string(),
+                message: "正在关闭远控会话与后台服务，准备自动更新…".to_string(),
                 saved_path: Some(saved.clone()),
             },
         );
@@ -455,6 +469,7 @@ fn install_downloaded_asset(
             .map_err(|e| format!("挂载 DMG 失败：{e}"))?;
 
         if status.success() && mount_point.join("NodeX.app").is_dir() {
+            prepare_for_update();
             let pid = std::process::id().to_string();
             let script = r#"
 PID="$1"
@@ -463,10 +478,18 @@ TARGET="$3"
 DMG="$4"
 BACKUP="${TARGET}.bak"
 i=0
-while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 60 ]; do
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 40 ]; do
   sleep 0.2
   i=$((i + 1))
 done
+if kill -0 "$PID" 2>/dev/null; then
+  kill -TERM "$PID" 2>/dev/null || true
+  sleep 0.5
+  kill -KILL "$PID" 2>/dev/null || true
+fi
+pkill -TERM -f "$TARGET/Contents/MacOS/" 2>/dev/null || true
+sleep 0.3
+pkill -KILL -f "$TARGET/Contents/MacOS/" 2>/dev/null || true
 rm -rf "$BACKUP"
 if [ -d "$TARGET" ]; then
   mv "$TARGET" "$BACKUP" || { hdiutil detach "$MNT" -quiet; exit 1; }
@@ -522,13 +545,43 @@ fi
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_update_waiter_script() -> &'static str {
+    r#"$targetPid = [int]$args[0]
+$installer = $args[1]
+$isMsi = ($args[2] -eq '1')
+for ($i = 0; $i -lt 40; $i++) {
+    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+}
+if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {
+    Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
+}
+Get-Process -Name 'nodex-viewer','nodex-hostd' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 400
+if ($isMsi) {
+    Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $installer)
+} else {
+    Start-Process -FilePath $installer
+}
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"#
+}
+
 #[cfg(target_os = "windows")]
-fn install_downloaded_asset(
+fn install_downloaded_asset<F>(
     app: &AppHandle,
     installer_path: &Path,
     downloaded: u64,
     total: u64,
-) -> Result<(), String> {
+    prepare_for_update: F,
+) -> Result<(), String>
+where
+    F: FnOnce(),
+{
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let saved = installer_path.to_string_lossy().to_string();
     emit_progress(
         app,
@@ -537,35 +590,270 @@ fn install_downloaded_asset(
             downloaded_bytes: downloaded,
             total_bytes: total,
             percent: 100.0,
-            message: "正在启动安装程序并退出当前版本…".to_string(),
+            message: "正在关闭远控会话并退出当前版本，随后启动安装程序…".to_string(),
             saved_path: Some(saved),
         },
     );
+
+    prepare_for_update();
 
     let is_msi = installer_path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.eq_ignore_ascii_case("msi"))
         .unwrap_or(false);
-    let spawn_res = if is_msi {
-        Command::new("msiexec").arg("/i").arg(installer_path).spawn()
-    } else {
-        Command::new(installer_path).spawn()
-    };
-    spawn_res.map_err(|e| format!("启动安装程序失败：{e}"))?;
-    std::thread::sleep(Duration::from_millis(300));
+    let pid = std::process::id().to_string();
+    let script_path = std::env::temp_dir().join(format!("nodex_update_{pid}.ps1"));
+    let launched_via_ps = fs::write(&script_path, windows_update_waiter_script()).is_ok()
+        && Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script_path)
+            .arg(&pid)
+            .arg(installer_path)
+            .arg(if is_msi { "1" } else { "0" })
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok();
+
+    if !launched_via_ps {
+        let _ = fs::remove_file(&script_path);
+        let spawn_res = if is_msi {
+            Command::new("msiexec").arg("/i").arg(installer_path).spawn()
+        } else {
+            Command::new(installer_path).spawn()
+        };
+        spawn_res.map_err(|e| format!("启动安装程序失败：{e}"))?;
+    }
+
+    std::thread::sleep(Duration::from_millis(250));
     app.exit(0);
     Ok(())
 }
 
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn is_deb_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("deb"))
+        .unwrap_or(false)
+}
+
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn is_appimage_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("appimage"))
+        .unwrap_or(false)
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn install_downloaded_asset(
+fn find_executable_in_path(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn install_downloaded_asset<F>(
     app: &AppHandle,
     installer_path: &Path,
     downloaded: u64,
     total: u64,
-) -> Result<(), String> {
+    prepare_for_update: F,
+) -> Result<(), String>
+where
+    F: FnOnce(),
+{
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
     let saved = installer_path.to_string_lossy().to_string();
+    let pid = std::process::id().to_string();
+
+    // Path 1: AppImage self-replacement when running from a writable AppImage path.
+    if is_appimage_path(installer_path) {
+        if let Some(target_appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
+            let parent_writable = target_appimage
+                .parent()
+                .map(|dir| {
+                    let probe = dir.join(format!(".nodex_write_probe_{pid}"));
+                    match fs::File::create(&probe) {
+                        Ok(_) => {
+                            let _ = fs::remove_file(&probe);
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                })
+                .unwrap_or(false);
+            if target_appimage.is_file() && parent_writable {
+                emit_progress(
+                    app,
+                    UpdateProgressEvent {
+                        stage: "installing".to_string(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent: 100.0,
+                        message: "正在关闭远控会话并替换 AppImage 更新包…".to_string(),
+                        saved_path: Some(saved),
+                    },
+                );
+                prepare_for_update();
+                let script = r#"
+PID="$1"
+NEW="$2"
+TARGET="$3"
+BACKUP="${TARGET}.bak"
+i=0
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 40 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+if kill -0 "$PID" 2>/dev/null; then
+  kill -TERM "$PID" 2>/dev/null || true
+  sleep 0.5
+  kill -KILL "$PID" 2>/dev/null || true
+fi
+pkill -TERM -x nodex-viewer 2>/dev/null || true
+pkill -TERM -x nodex-hostd 2>/dev/null || true
+sleep 0.3
+pkill -KILL -x nodex-viewer 2>/dev/null || true
+pkill -KILL -x nodex-hostd 2>/dev/null || true
+chmod +x "$NEW" || exit 1
+rm -f "$BACKUP"
+if [ -f "$TARGET" ]; then
+  mv "$TARGET" "$BACKUP" || exit 1
+fi
+if cp "$NEW" "$TARGET" && chmod +x "$TARGET"; then
+  rm -f "$BACKUP" "$NEW"
+  nohup "$TARGET" >/dev/null 2>&1 &
+else
+  if [ -f "$BACKUP" ]; then
+    mv "$BACKUP" "$TARGET"
+  fi
+  nohup "$TARGET" >/dev/null 2>&1 &
+fi
+"#;
+                Command::new("nohup")
+                    .args(["/bin/sh", "-c", script, "_", &pid])
+                    .arg(installer_path)
+                    .arg(&target_appimage)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("启动 AppImage 更新脚本失败：{e}"))?;
+                std::thread::sleep(Duration::from_millis(250));
+                app.exit(0);
+                return Ok(());
+            }
+        }
+    }
+
+    // Path 2: .deb automated install via single pkexec elevation (apt-get or dpkg).
+    if is_deb_path(installer_path)
+        && find_executable_in_path("pkexec")
+        && (find_executable_in_path("apt-get") || find_executable_in_path("dpkg"))
+    {
+        let tmp_deb = std::env::temp_dir().join(format!("nodex_update_{pid}.deb"));
+        let copy_ok = fs::copy(installer_path, &tmp_deb).is_ok()
+            && fs::set_permissions(&tmp_deb, fs::Permissions::from_mode(0o644)).is_ok();
+        if copy_ok {
+            let relaunch_bin = std::env::current_exe()
+                .unwrap_or_else(|_| PathBuf::from("/usr/bin/nodex-desktop"));
+            emit_progress(
+                app,
+                UpdateProgressEvent {
+                    stage: "installing".to_string(),
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                    percent: 100.0,
+                    message: "正在关闭远控会话并请求管理员权限自动安装更新…".to_string(),
+                    saved_path: Some(saved.clone()),
+                },
+            );
+            prepare_for_update();
+            let script = r#"
+PID="$1"
+TMP_DEB="$2"
+ORIG_DEB="$3"
+RELAUNCH="$4"
+i=0
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 40 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+if kill -0 "$PID" 2>/dev/null; then
+  kill -TERM "$PID" 2>/dev/null || true
+  sleep 0.5
+  kill -KILL "$PID" 2>/dev/null || true
+fi
+pkill -TERM -x nodex-viewer 2>/dev/null || true
+pkill -TERM -x nodex-hostd 2>/dev/null || true
+sleep 0.3
+pkill -KILL -x nodex-viewer 2>/dev/null || true
+pkill -KILL -x nodex-hostd 2>/dev/null || true
+OK=0
+if command -v apt-get >/dev/null 2>&1; then
+  if pkexec env DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "$TMP_DEB"; then
+    OK=1
+  fi
+elif command -v dpkg >/dev/null 2>&1; then
+  if pkexec dpkg -i "$TMP_DEB"; then
+    OK=1
+  fi
+fi
+rm -f "$TMP_DEB"
+if [ "$OK" -eq 1 ]; then
+  rm -f "$ORIG_DEB"
+  if [ -x /usr/bin/nodex-desktop ]; then
+    RELAUNCH="/usr/bin/nodex-desktop"
+  fi
+  nohup "$RELAUNCH" >/dev/null 2>&1 &
+else
+  xdg-open "$(dirname "$ORIG_DEB")" >/dev/null 2>&1 || true
+  if [ -x "$RELAUNCH" ]; then
+    nohup "$RELAUNCH" >/dev/null 2>&1 &
+  fi
+fi
+"#;
+            let spawned = Command::new("nohup")
+                .args(["/bin/sh", "-c", script, "_", &pid])
+                .arg(&tmp_deb)
+                .arg(installer_path)
+                .arg(&relaunch_bin)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if spawned.is_ok() {
+                std::thread::sleep(Duration::from_millis(250));
+                app.exit(0);
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp_deb);
+        }
+    }
+
+    // Path 3: Fallback when pkexec is unavailable or package format is unknown.
     if let Some(dir) = installer_path.parent() {
         let _ = Command::new("xdg-open").arg(dir).spawn();
     }
@@ -576,7 +864,9 @@ fn install_downloaded_asset(
             downloaded_bytes: downloaded,
             total_bytes: total,
             percent: 100.0,
-            message: format!("更新包已下载至 {saved}，请手动安装"),
+            message: format!(
+                "更新包已下载至 {saved}，当前系统未检测到 pkexec 自动提权工具，请手动安装"
+            ),
             saved_path: Some(saved),
         },
     );
@@ -670,5 +960,27 @@ mod tests {
         assert!(verify_sha256_digest(hash, Some("sha256:abcdef0123456789")).is_ok());
         assert!(verify_sha256_digest(hash, Some("SHA256:ABCDEF0123456789")).is_ok());
         assert!(verify_sha256_digest(hash, Some("sha256:0000000000000000")).is_err());
+    }
+
+    #[test]
+    fn windows_waiter_script_is_ascii_and_handles_cleanup() {
+        let script = windows_update_waiter_script();
+        assert!(script.is_ascii(), "PowerShell waiter script must be pure ASCII");
+        assert!(script.contains("$targetPid"));
+        assert!(script.contains("nodex-viewer"));
+        assert!(script.contains("nodex-hostd"));
+        assert!(script.contains("msiexec.exe"));
+        assert!(script.contains("Remove-Item"));
+    }
+
+    #[test]
+    fn linux_package_extension_detection() {
+        assert!(is_deb_path(Path::new("/tmp/NodeX_1.0.4_linux_amd64.deb")));
+        assert!(is_deb_path(Path::new("/tmp/NodeX.DEB")));
+        assert!(!is_deb_path(Path::new("/tmp/NodeX.AppImage")));
+
+        assert!(is_appimage_path(Path::new("/tmp/NodeX.AppImage")));
+        assert!(is_appimage_path(Path::new("/tmp/nodex.appimage")));
+        assert!(!is_appimage_path(Path::new("/tmp/NodeX.deb")));
     }
 }

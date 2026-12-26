@@ -13,13 +13,13 @@ use nodex_platform::clipboard::{new_system_seeded, recommended_poll_interval};
 use nodex_platform::test_source::{VirtualInputInjector, VirtualTestSource, VIRTUAL_DISPLAY_ID};
 use nodex_platform::{
     create_encoder, create_input_injector, create_screen_capturer, ensure_virtual_display,
-    has_physical_display, list_displays, lock_screen, supported_codecs, wake_display,
-    CapturedFrame, DisplayRect, InputInjector, ScreenCapturer,
+    has_physical_display, list_displays, lock_screen, supported_codecs, unlock_screen, wake_display,
+    CapturedFrame, DisplayRect, InputInjector, ScreenCapturer, UnlockOutcome,
 };
 use nodex_protocol::{
     AuthChallengeMode, AuthMessage, AuthSecretKind, ClipboardMessage, ControlMessage,
     FileTransferAck, FileTransferHeader, InputEvent, KeyCode, StreamConfig, StreamKind,
-    TerminalMessage,
+    TerminalMessage, UnlockRequest, UnlockResponse,
 };
 use nodex_transport::{
     extract_peer_fingerprint, read_framed, read_stream_kind, send_video_frame, write_framed,
@@ -224,6 +224,7 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
             mac_addr: None,
             os: "unknown".to_string(),
             trusted_at: Utc::now(),
+            unlock_password_enc: None,
         })?;
     } else {
         let _ = state
@@ -336,6 +337,18 @@ pub(crate) async fn handle_connection(conn: Connection, state: Arc<HostSharedSta
                     tokio::spawn(async move {
                         if let Err(e) = handle_terminal_stream(send, recv).await {
                             debug!("terminal stream ended: {e}");
+                        }
+                    });
+                }
+                StreamKind::Unlock => {
+                    let _ = send.set_priority(10);
+                    let st = state_streams.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) =
+                            handle_unlock_stream(send, recv, st, is_loopback_peer, capture_source)
+                                .await
+                        {
+                            debug!("unlock stream ended: {e}");
                         }
                     });
                 }
@@ -1219,5 +1232,71 @@ async fn handle_terminal_stream(mut send: SendStream, mut recv: RecvStream) -> R
 
     let _ = child.kill();
     writer_task.abort();
+    Ok(())
+}
+
+async fn handle_unlock_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    state: Arc<HostSharedState>,
+    is_loopback_peer: bool,
+    capture_source: CaptureSourceKind,
+) -> Result<()> {
+    let req: UnlockRequest = read_framed(&mut recv).await?;
+
+    let resp = if capture_source == CaptureSourceKind::VirtualTestCanvas {
+        UnlockResponse {
+            ok: false,
+            was_locked: false,
+            message: "虚拟测试画布不支持远程开锁".to_string(),
+        }
+    } else if is_loopback_peer && !state.allow_loopback_input.load(Ordering::Relaxed) {
+        UnlockResponse {
+            ok: false,
+            was_locked: false,
+            message: "回环安全模式已阻止自动开锁输入".to_string(),
+        }
+    } else if req.password.is_empty() || req.password.len() > 256 {
+        UnlockResponse {
+            ok: false,
+            was_locked: false,
+            message: "开锁密码长度无效".to_string(),
+        }
+    } else {
+        let password = req.password;
+        match tokio::task::spawn_blocking(move || unlock_screen(&password)).await {
+            Ok(UnlockOutcome::AlreadyUnlocked) => UnlockResponse {
+                ok: true,
+                was_locked: false,
+                message: "远端屏幕当前未锁定".to_string(),
+            },
+            Ok(UnlockOutcome::Unlocked) => {
+                info!("unlocked host screen per authenticated client request");
+                UnlockResponse {
+                    ok: true,
+                    was_locked: true,
+                    message: "已自动解锁远端屏幕".to_string(),
+                }
+            }
+            Ok(UnlockOutcome::Unsupported(message)) => UnlockResponse {
+                ok: false,
+                was_locked: true,
+                message,
+            },
+            Ok(UnlockOutcome::Failed(message)) => UnlockResponse {
+                ok: false,
+                was_locked: true,
+                message,
+            },
+            Err(e) => UnlockResponse {
+                ok: false,
+                was_locked: false,
+                message: format!("开锁任务执行异常：{e}"),
+            },
+        }
+    };
+
+    write_framed(&mut send, &resp).await?;
+    let _ = send.finish();
     Ok(())
 }

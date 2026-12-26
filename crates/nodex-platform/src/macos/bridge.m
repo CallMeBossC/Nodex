@@ -303,6 +303,18 @@ void nodex_macos_lock_screen(void) {
     }
 }
 
+int32_t nodex_macos_is_screen_locked(void) {
+    CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+    if (!dict) return 0;
+    CFBooleanRef locked = (CFBooleanRef)CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked"));
+    int32_t res = 0;
+    if (locked && CFGetTypeID(locked) == CFBooleanGetTypeID() && CFBooleanGetValue(locked)) {
+        res = 1;
+    }
+    CFRelease(dict);
+    return res;
+}
+
 int64_t nodex_macos_clipboard_change_count(void) {
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -1445,4 +1457,41 @@ void nodex_input_key(uint16_t vk_code, int32_t pressed, uint32_t modifiers_mask)
     CGEventSetFlags(ev, flags);
     CGEventPost(kCGHIDEventTap, ev);
     CFRelease(ev);
+}
+
+void nodex_input_key_unicode(uint16_t vk_code, uint16_t utf16_char, int32_t pressed, uint32_t modifiers_mask) {
+    CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)vk_code, pressed ? true : false);
+    if (!ev) return;
+    if (is_macos_modifier_vk(vk_code)) {
+        CGEventSetType(ev, kCGEventFlagsChanged);
+    }
+    if (utf16_char != 0) {
+        UniChar c = (UniChar)utf16_char;
+        CGEventKeyboardSetUnicodeString(ev, 1, &c);
+    }
+    CGEventFlags flags = 0;
+    if (modifiers_mask & (1 << 0)) flags |= kCGEventFlagMaskShift;
+    if (modifiers_mask & (1 << 1)) flags |= kCGEventFlagMaskControl;
+    if (modifiers_mask & (1 << 2)) flags |= kCGEventFlagMaskAlternate;
+    if (modifiers_mask & (1 << 3)) flags |= kCGEventFlagMaskCommand;
+    CGEventSetFlags(ev, flags);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
+void nodex_input_unicode_str(const uint16_t *chars, size_t len) {
+    if (!chars || len == 0) return;
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
+    if (down) {
+        CGEventKeyboardSetUnicodeString(down, (UniCharCount)len, (const UniChar *)chars);
+        CGEventPost(kCGHIDEventTap, down);
+        CFRelease(down);
+    }
+    usleep(12 * 1000);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
+    if (up) {
+        CGEventKeyboardSetUnicodeString(up, (UniCharCount)len, (const UniChar *)chars);
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(up);
+    }
 }

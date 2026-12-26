@@ -55,6 +55,7 @@ export interface DeviceCardInfo {
   mac_addr: string | null;
   online: boolean;
   trusted: boolean;
+  has_unlock_password: boolean;
   is_loopback: boolean;
 }
 

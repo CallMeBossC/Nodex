@@ -33,6 +33,7 @@ extern "C" {
     fn nodex_macos_open_settings(kind: i32) -> i32;
     fn nodex_macos_list_displays(out: *mut NodeXDisplayInfo, max_count: i32) -> i32;
     fn nodex_macos_lock_screen();
+    fn nodex_macos_is_screen_locked() -> i32;
     fn nodex_macos_wake_display();
     fn nodex_macos_has_physical_display() -> i32;
     fn nodex_macos_ensure_virtual_display(width: u32, height: u32, fps: u32) -> u32;
@@ -93,6 +94,8 @@ extern "C" {
     fn nodex_input_mouse_button(x: f64, y: f64, button: u32, pressed: i32, click_count: i32);
     fn nodex_input_scroll(dx: f64, dy: f64);
     fn nodex_input_key(vk_code: u16, pressed: i32, modifiers_mask: u32);
+    fn nodex_input_key_unicode(vk_code: u16, utf16_char: u16, pressed: i32, modifiers_mask: u32);
+    fn nodex_input_unicode_str(chars: *const u16, len: usize);
 }
 
 pub fn check_permissions() -> PermissionStatus {
@@ -122,6 +125,75 @@ pub fn open_permission_settings(kind: &str) -> Result<()> {
 pub fn lock_screen() -> Result<()> {
     unsafe { nodex_macos_lock_screen() };
     Ok(())
+}
+
+pub fn is_screen_locked() -> bool {
+    unsafe { nodex_macos_is_screen_locked() != 0 }
+}
+
+pub fn unlock_screen(password: &str) -> crate::UnlockOutcome {
+    use crate::UnlockOutcome;
+    if unsafe { nodex_macos_has_accessibility_permission() == 0 } {
+        return UnlockOutcome::Failed(
+            "macOS 被控端未授予「辅助功能」权限，无法自动输入开锁密码".to_string(),
+        );
+    }
+
+    wake_display();
+    std::thread::sleep(Duration::from_millis(350));
+
+    if !is_screen_locked() {
+        return UnlockOutcome::AlreadyUnlocked;
+    }
+
+    // Use ShiftLeft (0x38) rather than Escape so an empty lock-screen password field
+    // is never sent back to sleep.
+    unsafe {
+        nodex_input_key(0x38, 1, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        nodex_input_key(0x38, 0, 0);
+    }
+    std::thread::sleep(Duration::from_millis(350));
+
+    for ch in password.chars() {
+        if let Some((key, need_shift)) = crate::ascii_char_to_key(ch) {
+            if let Some(vk) = keycode_to_macos_vk(key) {
+                let mut u16_buf = [0u16; 2];
+                let encoded = ch.encode_utf16(&mut u16_buf);
+                let unit = encoded.first().copied().unwrap_or(0);
+                let mods = if need_shift { 1u32 } else { 0u32 };
+                unsafe {
+                    nodex_input_key_unicode(vk, unit, 1, mods);
+                    std::thread::sleep(Duration::from_millis(15));
+                    nodex_input_key_unicode(vk, unit, 0, mods);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        }
+        let mut u16_buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut u16_buf);
+        unsafe {
+            nodex_input_unicode_str(encoded.as_ptr(), encoded.len());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    std::thread::sleep(Duration::from_millis(40));
+    unsafe {
+        nodex_input_key(0x24, 1, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        nodex_input_key(0x24, 0, 0);
+    }
+
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(250));
+        if !is_screen_locked() {
+            return UnlockOutcome::Unlocked;
+        }
+    }
+
+    UnlockOutcome::Failed("已输入密码但屏幕仍处于锁定状态，请检查密码是否正确".to_string())
 }
 
 pub fn wake_display() {

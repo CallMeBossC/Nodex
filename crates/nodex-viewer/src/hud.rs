@@ -67,6 +67,7 @@ pub enum HudAction {
     SelectDisplay(u32),
     RequestKeyFrame,
     LockRemoteScreen,
+    UnlockRemoteScreen,
     SetClipboardSync(bool),
     KeymapToggled,
     Disconnect,
@@ -585,6 +586,19 @@ pub fn draw_hud(
                                 .clicked()
                             {
                                 actions.push(HudAction::LockRemoteScreen);
+                            }
+                            if tel.has_saved_unlock_password
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("解锁屏幕").size(12.0).color(accent_blue),
+                                        )
+                                        .fill(chip_bg)
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                            {
+                                actions.push(HudAction::UnlockRemoteScreen);
                             }
                         });
                         ui.add_space(4.0);

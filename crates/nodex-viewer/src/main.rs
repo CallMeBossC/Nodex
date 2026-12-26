@@ -541,6 +541,11 @@ impl ApplicationHandler<UserEvent> for ViewerApp {
                                     let _ = tx.send(ClientCommand::LockRemoteScreen);
                                 }
                             }
+                            HudAction::UnlockRemoteScreen => {
+                                if let Some(tx) = &self.cmd_tx {
+                                    let _ = tx.send(ClientCommand::UnlockRemoteScreen);
+                                }
+                            }
                             HudAction::SetClipboardSync(enabled) => {
                                 if let Some(tx) = &self.cmd_tx {
                                     let _ = tx.send(ClientCommand::SetClipboardSync(enabled));

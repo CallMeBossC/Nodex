@@ -21,6 +21,135 @@ pub fn lock_screen() -> Result<()> {
     Ok(())
 }
 
+pub fn is_screen_locked() -> bool {
+    let session_id = std::env::var("XDG_SESSION_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "auto".to_string());
+    if let Ok(output) = Command::new("loginctl")
+        .args(["show-session", &session_id, "-p", "LockedHint", "--value"])
+        .output()
+    {
+        if output.status.success() {
+            let val = String::from_utf8_lossy(&output.stdout).trim().to_ascii_lowercase();
+            if val == "yes" {
+                return true;
+            }
+            if val == "no" {
+                return false;
+            }
+        }
+    }
+
+    if let Ok(output) = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.gnome.ScreenSaver",
+            "--object-path",
+            "/org/gnome/ScreenSaver",
+            "--method",
+            "org.gnome.ScreenSaver.GetActive",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let val = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+            if val.contains("true") {
+                return true;
+            }
+            if val.contains("false") {
+                return false;
+            }
+        }
+    }
+
+    if let Ok(output) = Command::new("xscreensaver-command").arg("-time").output() {
+        if output.status.success() {
+            let val = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+            if val.contains("screen locked") {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+pub fn unlock_screen(password: &str) -> crate::UnlockOutcome {
+    use crate::UnlockOutcome;
+
+    if !is_screen_locked() {
+        return UnlockOutcome::AlreadyUnlocked;
+    }
+
+    let mut keys = Vec::with_capacity(password.chars().count());
+    for ch in password.chars() {
+        let Some(pair) = crate::ascii_char_to_key(ch) else {
+            return UnlockOutcome::Failed(
+                "Linux X11 自动开锁目前仅支持可打印 ASCII 字符密码".to_string(),
+            );
+        };
+        keys.push(pair);
+    }
+
+    let mut injector = match LinuxX11InputInjector::new() {
+        Ok(inj) => inj,
+        Err(e) => {
+            return UnlockOutcome::Failed(format!("无法连接 X11 输入接口：{e}"));
+        }
+    };
+    let rect = DisplayRect::new(0, 0, 1, 1);
+    let mods = nodex_protocol::Modifiers::default();
+
+    let send_key = |inj: &mut LinuxX11InputInjector, key: KeyCode, pressed: bool| {
+        let _ = inj.inject(
+            &InputEvent::Key {
+                key,
+                pressed,
+                modifiers: mods,
+            },
+            rect,
+        );
+    };
+
+    // Wake lock-screen password prompt with ShiftLeft
+    send_key(&mut injector, KeyCode::ShiftLeft, true);
+    std::thread::sleep(Duration::from_millis(20));
+    send_key(&mut injector, KeyCode::ShiftLeft, false);
+    std::thread::sleep(Duration::from_millis(400));
+
+    for (key, need_shift) in keys {
+        if need_shift {
+            send_key(&mut injector, KeyCode::ShiftLeft, true);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        send_key(&mut injector, key, true);
+        std::thread::sleep(Duration::from_millis(15));
+        send_key(&mut injector, key, false);
+        std::thread::sleep(Duration::from_millis(20));
+        if need_shift {
+            send_key(&mut injector, KeyCode::ShiftLeft, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    std::thread::sleep(Duration::from_millis(40));
+    send_key(&mut injector, KeyCode::Enter, true);
+    std::thread::sleep(Duration::from_millis(20));
+    send_key(&mut injector, KeyCode::Enter, false);
+
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(250));
+        if !is_screen_locked() {
+            return UnlockOutcome::Unlocked;
+        }
+    }
+
+    UnlockOutcome::Failed("已输入密码但屏幕仍处于锁定状态，请检查密码是否正确".to_string())
+}
+
 pub fn list_displays() -> Vec<DisplayDescriptor> {
     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
         return vec![virtual_display_descriptor(1280, 720)];

@@ -12,6 +12,7 @@ rustls.workspace = true
 x509-parser.workspace = true
 sha2.workspace = true
 hmac.workspace = true
+ring.workspace = true
 hex.workspace = true
 rand.workspace = true
 serde.workspace = true

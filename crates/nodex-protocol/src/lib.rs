@@ -15,7 +15,7 @@ pub use input::{InputEvent, KeyCode, Modifiers, MouseButton};
 pub use messages::{
     AuthChallengeMode, AuthMessage, AuthSecretKind, ClipboardMessage, ControlMessage,
     DisplayDescriptor, FileTransferAck, FileTransferHeader, StreamConfig, StreamKind,
-    TerminalMessage, VideoCodec,
+    TerminalMessage, UnlockRequest, UnlockResponse, VideoCodec,
 };
 pub use video::{
     packetize_frame, FrameReassembler, ReassembledFrame, VideoPacketHeader,

@@ -14,6 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
+use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -102,6 +103,29 @@ pub fn lock_screen() -> Result<()> {
     } else {
         Err(anyhow!("LockWorkStation failed"))
     }
+}
+
+pub fn is_screen_locked() -> bool {
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    unsafe {
+        let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if hdesk.is_null() {
+            true
+        } else {
+            let _ = CloseDesktop(hdesk);
+            false
+        }
+    }
+}
+
+pub fn unlock_screen(_password: &str) -> crate::UnlockOutcome {
+    if !is_screen_locked() {
+        return crate::UnlockOutcome::AlreadyUnlocked;
+    }
+    crate::UnlockOutcome::Unsupported(
+        "Windows 被控端受系统安全桌面隔离限制，当前用户态进程无法向锁屏界面自动输入密码"
+            .to_string(),
+    )
 }
 
 pub fn clipboard_change_count() -> Option<i64> {

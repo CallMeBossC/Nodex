@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use chrono::Utc;
-use nodex_crypto::{DeviceIdentity, Spake2Session, TrustStore, TrustedPeer};
+use nodex_crypto::{decrypt_peer_secret, DeviceIdentity, Spake2Session, TrustStore, TrustedPeer};
 use nodex_discovery::local_hostname;
 use nodex_platform::clipboard::{new_system_seeded, recommended_poll_interval};
 use nodex_platform::{create_decoder, DecodedFrame, VideoDecoder};
 use nodex_protocol::{
     AuthChallengeMode, AuthMessage, AuthSecretKind, ClipboardMessage, ControlMessage,
     DisplayDescriptor, FileTransferAck, FileTransferHeader, FrameReassembler, InputEvent,
-    StreamConfig, StreamKind, VideoCodec, PROTOCOL_VERSION,
+    StreamConfig, StreamKind, UnlockRequest, UnlockResponse, VideoCodec, PROTOCOL_VERSION,
 };
 use nodex_transport::{open_typed_bi_stream, read_framed, write_framed, QuicClient};
 use sha2::{Digest, Sha256};
@@ -54,6 +54,7 @@ pub struct SessionTelemetry {
     pub height: u32,
     pub codec: VideoCodec,
     pub displays: Vec<DisplayDescriptor>,
+    pub has_saved_unlock_password: bool,
     pub transfer_banner: Option<String>,
     pub error: Option<String>,
 }
@@ -81,6 +82,7 @@ impl Default for SessionTelemetry {
             height: 0,
             codec: VideoCodec::Hevc,
             displays: Vec::new(),
+            has_saved_unlock_password: false,
             transfer_banner: None,
             error: None,
         }
@@ -93,6 +95,7 @@ pub enum ClientCommand {
     SelectDisplay(u32),
     RequestKeyFrame,
     LockRemoteScreen,
+    UnlockRemoteScreen,
     SetClipboardSync(bool),
     SyncClipboardNow,
     SendFile(PathBuf),
@@ -325,6 +328,7 @@ async fn run_client_session(
                 mac_addr: None,
                 os: server_os.clone(),
                 trusted_at: Utc::now(),
+                unlock_password_enc: None,
             });
         }
         AuthMessage::AuthResult { ok: false, reason, .. } => {
@@ -332,6 +336,18 @@ async fn run_client_session(
         }
         other => return Err(anyhow!("expected AuthResult, got {:?}", other)),
     }
+
+    let saved_unlock_password = trust_store
+        .get(&server_fp)
+        .and_then(|peer| peer.unlock_password_enc)
+        .and_then(|enc| match decrypt_peer_secret(&identity, &server_fp, &enc) {
+            Ok(pw) if !pw.is_empty() => Some(pw),
+            Ok(_) => None,
+            Err(e) => {
+                warn!("failed to decrypt saved unlock password: {e}");
+                None
+            }
+        });
 
     let mut start_cfg = opts.initial_stream.clone();
     // Auto-negotiate codec against BOTH host's and local client's supported codecs
@@ -366,6 +382,7 @@ async fn run_client_session(
         t.supported_codecs = common_codecs;
         t.codec = start_cfg.codec;
         t.displays = displays.clone();
+        t.has_saved_unlock_password = saved_unlock_password.is_some();
         t.error = None;
     }
     on_wake();
@@ -375,6 +392,18 @@ async fn run_client_session(
     );
 
     write_framed(&mut ctrl_send, &ControlMessage::StartStream(start_cfg.clone())).await?;
+
+    if !opts.is_loopback {
+        if let Some(pw) = saved_unlock_password.clone() {
+            spawn_remote_unlock(
+                conn.clone(),
+                pw,
+                shared.clone(),
+                on_wake.clone(),
+                false,
+            );
+        }
+    }
 
     let (mut input_send, _input_recv) = open_typed_bi_stream(&conn, StreamKind::Input).await?;
     let (mut cb_send, mut cb_recv) = open_typed_bi_stream(&conn, StreamKind::Clipboard).await?;
@@ -796,6 +825,17 @@ async fn run_client_session(
                     ClientCommand::LockRemoteScreen => {
                         let _ = ctrl_tx.send(ControlMessage::LockRemoteScreen);
                     }
+                    ClientCommand::UnlockRemoteScreen => {
+                        if let Some(pw) = saved_unlock_password.clone() {
+                            spawn_remote_unlock(
+                                conn.clone(),
+                                pw,
+                                shared.clone(),
+                                on_wake.clone(),
+                                true,
+                            );
+                        }
+                    }
                     ClientCommand::SetClipboardSync(enabled) => {
                         let was_enabled = clipboard_enabled
                             .swap(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -938,6 +978,60 @@ async fn send_dropped_file(
         on_wake();
     });
     Ok(())
+}
+
+fn spawn_remote_unlock(
+    conn: quinn::Connection,
+    password: String,
+    shared: SharedViewerState,
+    on_wake: Arc<dyn Fn() + Send + Sync>,
+    notify_when_unlocked_already: bool,
+) {
+    tokio::spawn(async move {
+        let show_banner = |msg: String| {
+            let shared_clear = shared.clone();
+            let wake_clear = on_wake.clone();
+            let expected = msg.clone();
+            shared.telemetry.lock().unwrap().transfer_banner = Some(msg);
+            on_wake();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                let mut t = shared_clear.telemetry.lock().unwrap();
+                if t.transfer_banner.as_deref() == Some(expected.as_str()) {
+                    t.transfer_banner = None;
+                    drop(t);
+                    wake_clear();
+                }
+            });
+        };
+
+        let result = async {
+            let (mut send, mut recv) = open_typed_bi_stream(&conn, StreamKind::Unlock).await?;
+            write_framed(&mut send, &UnlockRequest { password }).await?;
+            let _ = send.finish();
+            let resp: UnlockResponse = read_framed(&mut recv).await?;
+            Ok::<UnlockResponse, anyhow::Error>(resp)
+        }
+        .await;
+
+        match result {
+            Ok(resp) => {
+                if resp.ok {
+                    if resp.was_locked || notify_when_unlocked_already {
+                        show_banner(resp.message);
+                    }
+                } else {
+                    show_banner(resp.message);
+                }
+            }
+            Err(e) => {
+                debug!("unlock stream error: {e}");
+                if notify_when_unlocked_already {
+                    show_banner("被控端版本较旧，不支持远程自动开锁".to_string());
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

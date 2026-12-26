@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use nodex_crypto::{default_data_dir, DeviceIdentity, Spake2Session, TrustStore, TrustedPeer};
+use nodex_crypto::{
+    default_data_dir, encrypt_peer_secret, DeviceIdentity, Spake2Session, TrustStore, TrustedPeer,
+};
 use nodex_discovery::{local_hostname, send_wol, DiscoveryService};
 use nodex_host::{CaptureSourceKind, HostConfig, HostHandle, HostRuntime, HostStatusSnapshot};
 use nodex_platform::open_permission_settings;
@@ -33,9 +35,91 @@ pub struct AppState {
     discovery: Option<DiscoveryService>,
     data_dir: PathBuf,
     terminals: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<TerminalMessage>>>>,
+    viewer_pids: Arc<Mutex<Vec<u32>>>,
     next_term_id: AtomicU64,
     tray_status_item: Arc<Mutex<Option<MenuItem<tauri::Wry>>>>,
     tray_toggle_item: Arc<Mutex<Option<MenuItem<tauri::Wry>>>>,
+}
+
+fn stop_all_sessions_and_services(
+    host: &HostHandle,
+    terminals: &Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<TerminalMessage>>>>,
+    viewer_pids: &Arc<Mutex<Vec<u32>>>,
+) {
+    // 1. Gracefully close active remote terminal streams.
+    let term_txs: Vec<mpsc::UnboundedSender<TerminalMessage>> = {
+        let mut map = terminals.lock().unwrap();
+        map.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in term_txs {
+        let _ = tx.send(TerminalMessage::Closed { exit_code: None });
+    }
+
+    // 2. Stop accepting new remote connections and shut down embedded host runtime.
+    host.set_accepting(false);
+    host.shutdown();
+
+    // 3. Snapshot tracked viewer PIDs and terminate them plus any stray helper processes.
+    let pids: Vec<u32> = {
+        let mut guard = viewer_pids.lock().unwrap();
+        std::mem::take(&mut *guard)
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for pid in pids {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string(), "/T"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        for image in ["nodex-viewer.exe", "nodex-hostd.exe"] {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/IM", image, "/T"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        for pid in &pids {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        for proc_name in ["nodex-viewer", "nodex-hostd"] {
+            let _ = Command::new("pkill")
+                .args(["-TERM", "-x", proc_name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        for pid in &pids {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        for proc_name in ["nodex-viewer", "nodex-hostd"] {
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-x", proc_name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -82,6 +166,7 @@ pub struct DeviceCardInfo {
     pub mac_addr: Option<String>,
     pub online: bool,
     pub trusted: bool,
+    pub has_unlock_password: bool,
     pub is_loopback: bool,
 }
 
@@ -200,6 +285,43 @@ fn revoke_trusted_peer(
 }
 
 #[tauri::command]
+fn set_peer_unlock_password(
+    state: State<'_, AppState>,
+    fingerprint: String,
+    password: Option<String>,
+) -> Result<bool, String> {
+    let trust_store = state.host.trust_store();
+    let _ = trust_store.reload();
+    if !trust_store.is_trusted(&fingerprint) {
+        return Err("仅支持为已信任设备保存开锁密码".to_string());
+    }
+    match password.filter(|s| !s.is_empty()) {
+        Some(pw) => {
+            if pw.len() > 256 {
+                return Err("开锁密码长度不能超过 256 字节".to_string());
+            }
+            let identity =
+                DeviceIdentity::load_or_create(&state.data_dir).map_err(|e| e.to_string())?;
+            let encrypted =
+                encrypt_peer_secret(&identity, &fingerprint, &pw).map_err(|e| e.to_string())?;
+            let updated = trust_store
+                .set_unlock_password_enc(&fingerprint, Some(encrypted))
+                .map_err(|e| e.to_string())?;
+            if !updated {
+                return Err("未找到对应的已信任设备".to_string());
+            }
+            Ok(true)
+        }
+        None => {
+            trust_store
+                .set_unlock_password_enc(&fingerprint, None)
+                .map_err(|e| e.to_string())?;
+            Ok(false)
+        }
+    }
+}
+
+#[tauri::command]
 fn open_macos_permission(kind: String) -> Result<(), String> {
     open_permission_settings(&kind).map_err(|e| e.to_string())
 }
@@ -215,6 +337,7 @@ fn pick_file_dialog() -> Option<String> {
 fn list_devices(state: State<'_, AppState>) -> Vec<DeviceCardInfo> {
     let status = state.host.status();
     let trust_store = state.host.trust_store();
+    let _ = trust_store.reload();
     let mut cards = Vec::new();
 
     cards.push(DeviceCardInfo {
@@ -228,6 +351,7 @@ fn list_devices(state: State<'_, AppState>) -> Vec<DeviceCardInfo> {
         mac_addr: nodex_discovery::primary_mac_address(),
         online: status.running,
         trusted: trust_store.is_trusted(&status.fingerprint),
+        has_unlock_password: false,
         is_loopback: true,
     });
 
@@ -241,6 +365,11 @@ fn list_devices(state: State<'_, AppState>) -> Vec<DeviceCardInfo> {
                 continue;
             }
             let ip = peer.addresses.first().cloned().unwrap_or_default();
+            let trusted_entry = trust_store.get(&peer.fingerprint);
+            let trusted = trusted_entry.is_some();
+            let has_unlock_password = trusted_entry
+                .and_then(|p| p.unlock_password_enc)
+                .is_some();
             cards.push(DeviceCardInfo {
                 id: peer.fingerprint.clone(),
                 device_id: peer.device_id,
@@ -251,7 +380,8 @@ fn list_devices(state: State<'_, AppState>) -> Vec<DeviceCardInfo> {
                 port: peer.port,
                 mac_addr: peer.mac_addr,
                 online: true,
-                trusted: trust_store.is_trusted(&peer.fingerprint),
+                trusted,
+                has_unlock_password,
                 is_loopback: false,
             });
         }
@@ -267,6 +397,7 @@ fn list_devices(state: State<'_, AppState>) -> Vec<DeviceCardInfo> {
             .parse::<SocketAddr>()
             .map(|a| a.port())
             .unwrap_or(DEFAULT_PORT);
+        let has_unlock_password = peer.unlock_password_enc.is_some();
         cards.push(DeviceCardInfo {
             id: peer.fingerprint.clone(),
             device_id: peer.device_id,
@@ -278,6 +409,7 @@ fn list_devices(state: State<'_, AppState>) -> Vec<DeviceCardInfo> {
             mac_addr: peer.mac_addr,
             online: false,
             trusted: true,
+            has_unlock_password,
             is_loopback: false,
         });
     }
@@ -323,7 +455,7 @@ fn find_viewer_binary() -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn launch_remote_session(req: ConnectRequest) -> Result<(), String> {
+fn launch_remote_session(state: State<'_, AppState>, req: ConnectRequest) -> Result<(), String> {
     let viewer_path = find_viewer_binary()?;
     let mut cmd = Command::new(&viewer_path);
     cmd.arg("--addr")
@@ -382,6 +514,14 @@ fn launch_remote_session(req: ConnectRequest) -> Result<(), String> {
         let _ = stdin.flush();
         drop(stdin);
     }
+
+    let pid = child.id();
+    let viewer_pids = state.viewer_pids.clone();
+    viewer_pids.lock().unwrap().push(pid);
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        viewer_pids.lock().unwrap().retain(|&p| p != pid);
+    });
     Ok(())
 }
 
@@ -481,6 +621,7 @@ async fn connect_and_auth(
                 mac_addr: None,
                 os: server_os,
                 trusted_at: chrono::Utc::now(),
+                unlock_password_enc: None,
             });
         }
         AuthMessage::AuthResult { ok: false, reason, .. } => {
@@ -761,9 +902,16 @@ async fn download_and_install_update(
     req: updater::UpdateDownloadRequest,
 ) -> Result<String, String> {
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || updater::download_and_install_blocking(app, data_dir, req))
-        .await
-        .map_err(|e| format!("下载更新任务异常：{e}"))?
+    let host = state.host.clone();
+    let terminals = state.terminals.clone();
+    let viewer_pids = state.viewer_pids.clone();
+    tokio::task::spawn_blocking(move || {
+        updater::download_and_install_blocking(app, data_dir, req, move || {
+            stop_all_sessions_and_services(&host, &terminals, &viewer_pids);
+        })
+    })
+    .await
+    .map_err(|e| format!("下载更新任务异常：{e}"))?
 }
 
 #[tauri::command]
@@ -824,6 +972,7 @@ pub fn run() {
         discovery,
         data_dir,
         terminals: Arc::new(Mutex::new(HashMap::new())),
+        viewer_pids: Arc::new(Mutex::new(Vec::new())),
         next_term_id: AtomicU64::new(1),
         tray_status_item: Arc::new(Mutex::new(None)),
         tray_toggle_item: Arc::new(Mutex::new(None)),
@@ -896,7 +1045,12 @@ pub fn run() {
                         sync_tray_host_status(&state, next);
                     }
                     "tray_quit" => {
-                        app.state::<AppState>().host.shutdown();
+                        let state = app.state::<AppState>();
+                        stop_all_sessions_and_services(
+                            &state.host,
+                            &state.terminals,
+                            &state.viewer_pids,
+                        );
                         app.exit(0);
                     }
                     _ => {}
@@ -966,6 +1120,7 @@ pub fn run() {
             set_loopback_input,
             set_virtual_display,
             revoke_trusted_peer,
+            set_peer_unlock_password,
             open_macos_permission,
             pick_file_dialog,
             list_devices,

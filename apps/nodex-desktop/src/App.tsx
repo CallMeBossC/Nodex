@@ -6,6 +6,7 @@ import { DeviceGrid } from "./components/DeviceGrid";
 import { HostPanel } from "./components/HostPanel";
 import { PairModal } from "./components/PairModal";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { UnlockPasswordModal } from "./components/UnlockPasswordModal";
 import type {
   DeviceCardInfo,
   HostStatusSnapshot,
@@ -47,6 +48,7 @@ export default function App() {
   const [hostStatus, setHostStatus] = useState<HostStatusSnapshot | null>(null);
   const [devices, setDevices] = useState<DeviceCardInfo[]>([]);
   const [pairTarget, setPairTarget] = useState<DeviceCardInfo | null>(null);
+  const [unlockTarget, setUnlockTarget] = useState<DeviceCardInfo | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<ViewerPreferences>(loadPrefs);
   const [updaterSettings, setUpdaterSettings] = useState<UpdaterSettings | null>(null);
@@ -232,6 +234,7 @@ export default function App() {
       mac_addr: null,
       online: true,
       trusted: false,
+      has_unlock_password: false,
       is_loopback: isLoopback,
     });
   };
@@ -453,6 +456,7 @@ export default function App() {
               devices={devices}
               hostStatus={hostStatus}
               onConnect={handleConnect}
+              onConfigureUnlock={setUnlockTarget}
               onQuickConnect={handleQuickConnect}
               onWol={async (mac) => {
                 try {
@@ -561,6 +565,25 @@ export default function App() {
           setPairTarget(null);
           if (target) {
             launchViewer(target, secret, authKind);
+          }
+        }}
+      />
+
+      <UnlockPasswordModal
+        target={unlockTarget}
+        isLight={isLight}
+        onClose={() => setUnlockTarget(null)}
+        onSave={async (fingerprint, password) => {
+          try {
+            const saved = await invoke<boolean>("set_peer_unlock_password", {
+              fingerprint,
+              password,
+            });
+            setUnlockTarget(null);
+            await refreshAll();
+            showToast(saved ? "已加密保存自动开锁密码" : "已清除开锁密码");
+          } catch (e) {
+            showToast(`保存失败: ${String(e)}`);
           }
         }}
       />

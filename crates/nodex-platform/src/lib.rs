@@ -129,6 +129,156 @@ pub fn open_permission_settings(kind: &str) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnlockOutcome {
+    AlreadyUnlocked,
+    Unlocked,
+    Unsupported(String),
+    Failed(String),
+}
+
+pub fn is_screen_locked() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::is_screen_locked();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return windows::is_screen_locked();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return linux::is_screen_locked();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+pub fn unlock_screen(password: &str) -> UnlockOutcome {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::unlock_screen(password);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return windows::unlock_screen(password);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return linux::unlock_screen(password);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = password;
+        UnlockOutcome::Unsupported("当前平台暂不支持远程自动开锁".to_string())
+    }
+}
+
+/// Maps a printable US-ASCII character (0x20..=0x7E) to `(KeyCode, needs_shift)`.
+pub fn ascii_char_to_key(ch: char) -> Option<(nodex_protocol::KeyCode, bool)> {
+    use nodex_protocol::KeyCode;
+    Some(match ch {
+        'a' => (KeyCode::A, false),
+        'b' => (KeyCode::B, false),
+        'c' => (KeyCode::C, false),
+        'd' => (KeyCode::D, false),
+        'e' => (KeyCode::E, false),
+        'f' => (KeyCode::F, false),
+        'g' => (KeyCode::G, false),
+        'h' => (KeyCode::H, false),
+        'i' => (KeyCode::I, false),
+        'j' => (KeyCode::J, false),
+        'k' => (KeyCode::K, false),
+        'l' => (KeyCode::L, false),
+        'm' => (KeyCode::M, false),
+        'n' => (KeyCode::N, false),
+        'o' => (KeyCode::O, false),
+        'p' => (KeyCode::P, false),
+        'q' => (KeyCode::Q, false),
+        'r' => (KeyCode::R, false),
+        's' => (KeyCode::S, false),
+        't' => (KeyCode::T, false),
+        'u' => (KeyCode::U, false),
+        'v' => (KeyCode::V, false),
+        'w' => (KeyCode::W, false),
+        'x' => (KeyCode::X, false),
+        'y' => (KeyCode::Y, false),
+        'z' => (KeyCode::Z, false),
+        'A' => (KeyCode::A, true),
+        'B' => (KeyCode::B, true),
+        'C' => (KeyCode::C, true),
+        'D' => (KeyCode::D, true),
+        'E' => (KeyCode::E, true),
+        'F' => (KeyCode::F, true),
+        'G' => (KeyCode::G, true),
+        'H' => (KeyCode::H, true),
+        'I' => (KeyCode::I, true),
+        'J' => (KeyCode::J, true),
+        'K' => (KeyCode::K, true),
+        'L' => (KeyCode::L, true),
+        'M' => (KeyCode::M, true),
+        'N' => (KeyCode::N, true),
+        'O' => (KeyCode::O, true),
+        'P' => (KeyCode::P, true),
+        'Q' => (KeyCode::Q, true),
+        'R' => (KeyCode::R, true),
+        'S' => (KeyCode::S, true),
+        'T' => (KeyCode::T, true),
+        'U' => (KeyCode::U, true),
+        'V' => (KeyCode::V, true),
+        'W' => (KeyCode::W, true),
+        'X' => (KeyCode::X, true),
+        'Y' => (KeyCode::Y, true),
+        'Z' => (KeyCode::Z, true),
+        '0' => (KeyCode::Digit0, false),
+        '1' => (KeyCode::Digit1, false),
+        '2' => (KeyCode::Digit2, false),
+        '3' => (KeyCode::Digit3, false),
+        '4' => (KeyCode::Digit4, false),
+        '5' => (KeyCode::Digit5, false),
+        '6' => (KeyCode::Digit6, false),
+        '7' => (KeyCode::Digit7, false),
+        '8' => (KeyCode::Digit8, false),
+        '9' => (KeyCode::Digit9, false),
+        ')' => (KeyCode::Digit0, true),
+        '!' => (KeyCode::Digit1, true),
+        '@' => (KeyCode::Digit2, true),
+        '#' => (KeyCode::Digit3, true),
+        '$' => (KeyCode::Digit4, true),
+        '%' => (KeyCode::Digit5, true),
+        '^' => (KeyCode::Digit6, true),
+        '&' => (KeyCode::Digit7, true),
+        '*' => (KeyCode::Digit8, true),
+        '(' => (KeyCode::Digit9, true),
+        ' ' => (KeyCode::Space, false),
+        '-' => (KeyCode::Minus, false),
+        '_' => (KeyCode::Minus, true),
+        '=' => (KeyCode::Equal, false),
+        '+' => (KeyCode::Equal, true),
+        '[' => (KeyCode::BracketLeft, false),
+        '{' => (KeyCode::BracketLeft, true),
+        ']' => (KeyCode::BracketRight, false),
+        '}' => (KeyCode::BracketRight, true),
+        '\\' => (KeyCode::Backslash, false),
+        '|' => (KeyCode::Backslash, true),
+        ';' => (KeyCode::Semicolon, false),
+        ':' => (KeyCode::Semicolon, true),
+        '\'' => (KeyCode::Quote, false),
+        '"' => (KeyCode::Quote, true),
+        '`' => (KeyCode::Backquote, false),
+        '~' => (KeyCode::Backquote, true),
+        ',' => (KeyCode::Comma, false),
+        '<' => (KeyCode::Comma, true),
+        '.' => (KeyCode::Period, false),
+        '>' => (KeyCode::Period, true),
+        '/' => (KeyCode::Slash, false),
+        '?' => (KeyCode::Slash, true),
+        _ => return None,
+    })
+}
+
 pub fn lock_screen() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -344,5 +494,26 @@ pub fn create_input_injector() -> Box<dyn InputInjector> {
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Box::new(test_source::NoopInputInjector)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ascii_char_to_key;
+
+    #[test]
+    fn ascii_char_to_key_covers_all_95_printable_ascii() {
+        let mut count = 0usize;
+        for byte in 0x20u8..=0x7Eu8 {
+            let ch = byte as char;
+            assert!(
+                ascii_char_to_key(ch).is_some(),
+                "missing mapping for ASCII char {ch:?} (0x{byte:02x})"
+            );
+            count += 1;
+        }
+        assert_eq!(count, 95);
+        assert!(ascii_char_to_key('\n').is_none());
+        assert!(ascii_char_to_key('中').is_none());
     }
 }

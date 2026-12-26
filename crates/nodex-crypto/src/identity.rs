@@ -143,4 +143,8 @@ impl DeviceIdentity {
     pub fn private_key_der(&self) -> PrivateKeyDer<'static> {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.pkcs8_der.clone()))
     }
+
+    pub(crate) fn secret_key_material(&self) -> &[u8] {
+        &self.pkcs8_der
+    }
 }

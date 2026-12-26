@@ -9,6 +9,7 @@ pub enum StreamKind {
     FileTransfer = 4,
     Ping = 5,
     Terminal = 6,
+    Unlock = 7,
 }
 
 impl TryFrom<u8> for StreamKind {
@@ -22,6 +23,7 @@ impl TryFrom<u8> for StreamKind {
             4 => Ok(StreamKind::FileTransfer),
             5 => Ok(StreamKind::Ping),
             6 => Ok(StreamKind::Terminal),
+            7 => Ok(StreamKind::Unlock),
             _ => Err(()),
         }
     }
@@ -184,4 +186,16 @@ pub enum TerminalMessage {
     Output(Vec<u8>),
     Resize { cols: u16, rows: u16 },
     Closed { exit_code: Option<i32> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnlockRequest {
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnlockResponse {
+    pub ok: bool,
+    pub was_locked: bool,
+    pub message: String,
 }
